@@ -14216,7 +14216,7 @@ void main () {
     }
     resize(resizeMode) {
       let canvas = this.canvas;
-      var dpr = window.devicePixelRatio || 1;
+      var dpr = window.__SPINE_DPR || window.devicePixelRatio || 1;
       var w = Math.round(canvas.clientWidth * dpr);
       var h = Math.round(canvas.clientHeight * dpr);
       if (canvas.width != w || canvas.height != h) {
@@ -14606,7 +14606,7 @@ void main () {
       }
       try {
         this.canvas = findWithClass(dom, "spine-player-canvas");
-        this.context = new ManagedWebGLRenderingContext(this.canvas, { alpha: config.alpha, preserveDrawingBuffer: config.preserveDrawingBuffer });
+        this.context = new ManagedWebGLRenderingContext(this.canvas, { alpha: config.alpha, preserveDrawingBuffer: config.preserveDrawingBuffer, premultipliedAlpha: config.premultipliedAlpha });
         this.sceneRenderer = new SceneRenderer(this.canvas, this.context, true);
         if (config.showLoading)
           this.loadingScreen = new LoadingScreen(this.sceneRenderer);

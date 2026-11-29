@@ -32,16 +32,27 @@
             transition: opacity 0.3s ease;
             pointer-events: none;
             white-space: pre-wrap; /* 让 \n 生效 */
+            max-height: 58%;
+            overflow: hidden;
             display: none;
             z-index: 9999;
         }
         #player-container { 
-            width: 100%; height: 100%; display: block; 
+            position: absolute; left: 0; bottom: 0; display: block;
+            width: 100vw; height: var(--stage-h, 100vh);
             transform-origin: bottom center; 
         }
     </style>
 </head>
 <body>
+<script>
+    // 画质兜底：低 DPI 屏幕时用 2x 后备缓冲渲染，再由浏览器缩小显示，减少锯齿与细节丢失
+    (function () {
+        const base = window.devicePixelRatio || 1;
+        window.__SPINE_DPR = Math.max(base, 2);
+    })();
+</script>
+
     <div id="player-container"></div>
     <div id="subtitle-box"></div>
     <script>
@@ -62,6 +73,7 @@
         let petPlayer = null;
         let actionQueue = [];
         let isPlaying = false;
+        let idleAnimation = "idle";
         window.availableAnimations = [];
 
         window.addEventListener("DOMContentLoaded", function() {
@@ -69,8 +81,14 @@
             const skelPath = urlParams.get('skel');
             const atlasPath = urlParams.get('atlas');
             const scaleParam = parseFloat(urlParams.get('scale')) || 0.45;
+            // 舞台高度固定为桌宠的完整高度：窗口只显示舞台底部，字幕出现时才向上展开
+            const stageHeight = parseInt(urlParams.get('stage')) || 0;
 
             if (!skelPath || !atlasPath) return;
+
+            if (stageHeight > 0) {
+                document.documentElement.style.setProperty('--stage-h', stageHeight + 'px');
+            }
 
             const container = document.getElementById("player-container");
             container.style.transform = `scale(${scaleParam})`;
@@ -78,8 +96,9 @@
             const player = new spine.SpinePlayer("player-container", {
                 binaryUrl: skelPath,
                 atlasUrl: atlasPath,
-                animation: "born",
+                animation: "idle",
                 alpha: true,
+                premultipliedAlpha: false,
                 showControls: false,
                 debug: false,
                 
@@ -95,19 +114,13 @@
 
                 success: function(inst) {
                     petPlayer = inst;
+                    window.petPlayer = inst;
                     
-                    // 🎯 核心修复：纯手动平移，把骨架挪到视口中心！
-                    // 相当于把零点 (0,0) 挪到了画面正中间
-                    setTimeout(() => {
-                        // 👇 新增：直接缩放骨架，数值越大，模型越大（推荐范围 1.5 - 3.0，你可以自己试）
-                        inst.skeleton.scaleX = 2.0; 
-                        inst.skeleton.scaleY = 2.0; 
-
-                        // 平移
-                        inst.skeleton.x = 0; 
-                        // 注意：模型放大后，Y轴的偏移值也要跟着调整，不然脚可能会悬空或穿底
-                        inst.skeleton.y = -550; 
-                    }, 100);
+                    // 👈 立刻设置坐标，不要延迟。因为现在是 idle，不影响后续。
+                    inst.skeleton.scaleX = 2.0; 
+                    inst.skeleton.scaleY = 2.0; 
+                    inst.skeleton.x = 0; 
+                    inst.skeleton.y = -550; 
 
                     try {
                         if (inst.animationState && inst.animationState.getCurrent(0) && inst.animationState.getCurrent(0).animation) {
@@ -127,9 +140,9 @@
                             const animName = trackEntry.animation ? trackEntry.animation.name : "";
                             if (actionQueue.length > 0) {
                                 playNextInQueue();
-                            } else if (animName !== "idle" && animName !== "sleep") {
+                            } else if (animName !== idleAnimation && animName !== "sleep") {
                                 isPlaying = false;
-                                safeSetAnimation(inst, "idle", true);
+                                safeSetAnimation(inst, idleAnimation, true);
                             } else if (animName === "sleep") {
                                 safeSetAnimation(inst, "sleep", true);
                             }
@@ -155,15 +168,61 @@
             }
         }
 
+        window.setIdleAnimation = function(name) {
+            idleAnimation = (name && name !== "") ? name : "idle";
+        };
+
+        // 形态变化时：舞台变高 + 反向缩放，保持角色视觉大小不变
+        window.setStageMetrics = function(stageH, scale, offsetY) {
+            const root = document.documentElement;
+            const clamped = Math.max(120, Math.round(stageH || 0));
+            root.style.setProperty('--stage-h', clamped + 'px');
+            const container = document.getElementById('player-container');
+            if (container) {
+                const parts = [];
+                if (scale && Math.abs(scale - 1) > 0.001) parts.push(`scale(${scale})`);
+                if (offsetY) parts.push(`translateY(${Math.round(offsetY)}px)`);
+                container.style.transform = parts.join(' ') || '';
+            }
+            requestAnimationFrame(() => {
+                try {
+                    if (window.petPlayer && window.petPlayer.sceneRenderer &&
+                        window.petPlayer.sceneRenderer.resize) {
+                        window.petPlayer.sceneRenderer.resize(1);
+                    }
+                } catch (e) {}
+            });
+        };
+
         window.playAction = function(actionName) {
             if (!petPlayer) return;
+            if (actionName === "idle") actionName = idleAnimation;
             if (!window.availableAnimations.includes(actionName)) {
-                actionName = "idle"; 
+                actionName = idleAnimation;
+                if (!window.availableAnimations.includes(actionName)) actionName = "idle";
             }
             actionQueue = []; 
             isPlaying = true;
-            const isLoop = (actionName === "idle" || actionName === "sleep");
+            const isLoop = (actionName === idleAnimation || actionName === "sleep");
             safeSetAnimation(petPlayer, actionName, isLoop);
+        };
+
+        window.showStatusBadge = function(text) {
+            let badge = document.getElementById("status-badge");
+            if (!badge) {
+                badge = document.createElement("div");
+                badge.id = "status-badge";
+                badge.style.cssText = "position:fixed;top:8px;right:8px;padding:3px 10px;border-radius:10px;" +
+                    "background:rgba(70,25,95,0.78);color:#fff;font-size:12px;z-index:999;" +
+                    "pointer-events:none;transition:opacity .3s;font-family:'Microsoft YaHei',sans-serif;";
+                document.body.appendChild(badge);
+            }
+            if (!text) {
+                badge.style.opacity = "0";
+                return;
+            }
+            badge.textContent = text;
+            badge.style.opacity = "1";
         };
 
         window.playComboList = function(animList) {
@@ -171,15 +230,23 @@
             let validAnims = animList.filter(name => window.availableAnimations.includes(name));
             if (validAnims.length > 0) {
                 actionQueue = validAnims;
-                if (!isPlaying) {
-                    playNextInQueue();
-                }
+                // 直接打断当前 idle 并播放：之前 isPlaying=true 时队列会永远卡住
+                isPlaying = false;
+                playNextInQueue();
             }
         };
                 // 👇 智能语速同步版：精确匹配音频时长
         let typingTimer = null;
         let nextSentenceTimer = null;
         let hideDisplayTimer = null; 
+        let subtitleActive = false;
+
+        // 通知主程序：字幕出现了（窗口需要向上展开）还是消失了（可以收起）
+        function setSubtitleActive(active) {
+            if (subtitleActive === active) return;
+            subtitleActive = active;
+            document.title = active ? "SUBTITLE:1" : "SUBTITLE:0";
+        }
 
         window.hideSubtitle = function() {
             const box = document.getElementById("subtitle-box");
@@ -189,6 +256,7 @@
             if (hideDisplayTimer) clearTimeout(hideDisplayTimer); 
             
             box.style.opacity = 0;
+            setSubtitleActive(false);
             hideDisplayTimer = setTimeout(() => { box.style.display = 'none'; }, 300);
         };
 
@@ -207,6 +275,7 @@
             void box.offsetWidth; 
             box.style.opacity = 1;
             box.innerText = "";
+            setSubtitleActive(true);
             
             // 🎯 核心修复 1：建立总控定时器，直接匹配音频时长
             // 只要音频播完，不管字打没打完，立刻隐藏
@@ -216,42 +285,76 @@
 
             let sentences = text.split(/(?<=[。！？.!?\n])/).filter(s => s.trim().length > 0);
             if (sentences.length === 0) sentences = [text];
-            
-            let totalDurationMs = durationSec * 1000; 
-            let totalChars = text.replace(/[\s\n]/g, '').length; 
-            
-            let typingTimeBudget = totalDurationMs * 0.8;
-            let pauseTimeBudget = totalDurationMs * 0.2;
-            
-            let msPerChar = typingTimeBudget / Math.max(totalChars, 1);
-            msPerChar = Math.max(30, Math.min(150, msPerChar)); 
-            
+
+            // 英文按整词、中文按单字推进，避免把单词拆成字母滚动
+            function tokenize(sentence) {
+                const raw = sentence.match(/[A-Za-z]+(?:['’\-][A-Za-z]+)*\s*|\s+|[\s\S]/g) || [];
+                const tokens = [];
+                for (const piece of raw) {
+                    if (/^\s+$/.test(piece) && tokens.length) {
+                        tokens[tokens.length - 1] += piece;
+                    } else if (piece.trim()) {
+                        tokens.push(piece);
+                    }
+                }
+                return tokens;
+            }
+
+            let totalUnits = 0;
+            const tokenized = sentences.map(item => {
+                const tokens = tokenize(item.trim());
+                totalUnits += tokens.length;
+                return tokens;
+            });
+
+            let totalDurationMs = durationSec * 1000;
+            let typingTimeBudget = totalDurationMs * 0.75;
+            let pauseTimeBudget = totalDurationMs * 0.25;
+            let msPerUnit = typingTimeBudget / Math.max(totalUnits, 1);
+            msPerUnit = Math.max(18, Math.min(120, msPerUnit));
             let pausePerSentence = pauseTimeBudget / sentences.length;
 
             function typeNextSentence() {
-                if (sentences.length === 0) {
-                    // 🎯 核心修复 2：打完之后不再强行等 500ms，而是随缘等总控定时器来杀它
-                    return;
-                }
-                
-                let current = sentences.shift().trim();
+                if (tokenized.length === 0) return;
+                const tokens = tokenized.shift();
                 box.innerText = "";
-                let charIndex = 0;
-                
-                function typeChar() {
-                    if (charIndex < current.length) {
-                        box.innerText += current[charIndex];
-                        charIndex++;
-                        typingTimer = setTimeout(typeChar, msPerChar);
+                let index = 0;
+                function typeToken() {
+                    if (index < tokens.length) {
+                        box.innerText += tokens[index];
+                        index++;
+                        typingTimer = setTimeout(typeToken, msPerUnit);
                     } else {
                         nextSentenceTimer = setTimeout(typeNextSentence, pausePerSentence);
                     }
                 }
-                
-                typeChar();
+                typeToken();
             }
-            
+
             typeNextSentence();
+        };
+
+        // 👇 新增：流式输出专用——整段直出，不做逐字动画
+        window.showSubtitleStream = function(text, durationSec) {
+            const box = document.getElementById("subtitle-box");
+            if (typingTimer) clearTimeout(typingTimer);
+            if (nextSentenceTimer) clearTimeout(nextSentenceTimer);
+            if (hideDisplayTimer) clearTimeout(hideDisplayTimer);
+
+            if (!text) {
+                window.hideSubtitle();
+                return;
+            }
+
+            box.style.display = 'block';
+            void box.offsetWidth;
+            box.style.opacity = 1;
+            box.innerText = text;
+            setSubtitleActive(true);
+
+            if (durationSec > 0) {
+                hideDisplayTimer = setTimeout(() => { window.hideSubtitle(); }, durationSec * 1000);
+            }
         };
     </script>
 </body>

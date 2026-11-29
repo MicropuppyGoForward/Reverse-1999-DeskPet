@@ -4,33 +4,54 @@
     <meta charset="UTF-8">
     <title>Skill UI</title>
     <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: transparent;
+        }
+
         body {
-            margin: 0; 
-            padding: 0; /* 改为 0 */
-            background-color: transparent; /* 改为透明 */
-            display: flex; 
-            justify-content: center; 
-            align-items: flex-end; /* 让卡牌贴着窗口底部 */
-            height: 100vh; 
-            width: 100vw;
-            overflow: visible; /* 允许悬浮放大特效溢出 */
-            font-family: sans-serif;
+            display: flex;
+            justify-content: center;
+            align-items: flex-end;
+            font-family: 'Microsoft YaHei', sans-serif;
         }
 
-
-        #skill-board { 
-            display: flex; 
-            gap: 30px; 
-            align-items: flex-end; 
-            padding-bottom: 20px; /* 给底部留点空间，防止 hover 放大时贴边 */
+        /* 整个技能盘（顶栏 + 卡牌）作为一个整体参与尺寸测量 */
+        #skill-root {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: flex-end;
+            gap: 6px;
+            padding: 14px 8px 2px;
+            box-sizing: border-box;
+            max-width: 100%;
         }
-        /* 卡牌容器：不再固定宽高，由 JS 动态赋予比例 */
+
+        #skill-board {
+            display: flex;
+            flex-wrap: wrap;
+            gap: 16px;
+            row-gap: 14px;
+            align-items: flex-end;
+            justify-content: center;
+            align-content: flex-end;
+            padding-bottom: 5px;
+            box-sizing: border-box;
+            max-width: 100%;
+        }
+
         .skill-card {
-            position: relative; 
-            height: 100px; /* 统一高度，宽度由比例自动算 */
-            cursor: grab; 
-            transition: transform 0.2s, filter 0.2s;
-            border-radius: 8px; 
+            position: relative;
+            height: var(--card-h, 115px);
+            flex: 0 0 auto;
+            cursor: grab;
+            transition: transform 0.2s, filter 0.2s, opacity 0.2s;
+            border-radius: 8px;
         }
 
         .skill-card:hover {
@@ -38,45 +59,115 @@
             filter: drop-shadow(0 0 15px rgba(255, 215, 0, 0.8));
         }
 
+        .skill-card.is-locked {
+            opacity: 0.45;
+            filter: grayscale(0.7);
+        }
+        .skill-card.is-locked:hover {
+            filter: grayscale(0.5) drop-shadow(0 0 10px rgba(200, 200, 200, 0.5));
+        }
+
+        /* 释放反馈：普通技能跳两下，3 星强化释放一次更强的闪光 */
+        @keyframes card-cast {
+            0%   { transform: scale(1) rotate(0deg); filter: none; opacity: 1; }
+            25%  { transform: scale(1.14) rotate(-2deg); filter: brightness(1.55) drop-shadow(0 0 18px rgba(255, 220, 120, 0.9)); opacity: 0.95; }
+            50%  { transform: scale(0.97) rotate(1deg); filter: brightness(1.15); opacity: 0.72; }
+            75%  { transform: scale(1.06) rotate(0deg); filter: brightness(1.3) drop-shadow(0 0 12px rgba(255, 220, 120, 0.65)); opacity: 0.92; }
+            100% { transform: scale(1); filter: none; opacity: 1; }
+        }
+        .skill-card.cast { animation: card-cast 0.5s ease-out 2; }
+
+        @keyframes card-cast3 {
+            0%   { transform: scale(1) rotate(0deg); filter: none; opacity: 1; }
+            20%  { transform: scale(1.22) rotate(-3deg); filter: brightness(1.8) drop-shadow(0 0 26px rgba(255, 215, 90, 1)); opacity: 0.85; }
+            45%  { transform: scale(0.95) rotate(2deg); filter: brightness(1.2); opacity: 0.55; }
+            68%  { transform: scale(1.12) rotate(-1deg); filter: brightness(1.55) drop-shadow(0 0 20px rgba(255, 215, 90, 0.9)); opacity: 0.82; }
+            100% { transform: scale(1) rotate(0deg); filter: none; opacity: 1; }
+        }
+        .skill-card.cast3 { animation: card-cast3 0.85s cubic-bezier(0.2, 0.8, 0.2, 1) 1; }
+        .skill-card.ult { animation: card-cast3 0.95s ease-out 1; }
+
         .layer { position: absolute; pointer-events: none; background-size: 100% 100%; background-repeat: no-repeat; background-position: center; }
         .card-bg { top: 0; left: 0; width: 100%; height: 100%; z-index: 1; }
         .card-select-bg { top: 0; left: 0; width: 100%; height: 100%; z-index: 2; opacity: 0; transition: opacity 0.2s; }
         .skill-card:hover .card-select-bg { opacity: 1; }
-        
-        /* 角色插画：使用 contain 保证图片自身比例不变，且居中在预留框内 */
-        .main-icon { 
-            top: 9%; left: 1%; width: 96%; height: 78%; 
-            z-index: 3; 
-            background-size: contain; /* 关键：保证插画不变形 */
+
+        .main-icon {
+            top: 9%; left: 1%; width: 96%; height: 78%;
+            z-index: 3;
+            background-size: contain;
         }
 
-        /* 底部底托和类型图标 */
         .type-base { bottom: 0%; left: 3%; width: 91%; height: 20%; z-index: 4; background-size: contain; }
         .type-icon { bottom: 0%; left: 0%; width: 100%; height: 20%; z-index: 5; background-size: contain; }
 
-        /* 星星 */
         .star-container {
             position: absolute; top: -7%; left: 0; width: 100%;
             display: flex; justify-content: center; gap: 3px; z-index: 6;
         }
         .star { width: 15px; height: 15px; background-size: contain; background-repeat: no-repeat; }
 
-        /* ==== 大招特殊微调 ==== */
-        /* 大招的卡底(194x314)更修长，插画区域也不同 */
-        .is-ultimate .main-icon {
-            top: 12%; left: 9%; width: 83%; height: 83%;
+        .is-ultimate .main-icon { top: 12%; left: 9%; width: 83%; height: 83%; }
+        .is-ultimate .type-base { bottom: -9%; left: 6%; width: 90%; height: 20%; }
+
+        .level-badge {
+            position: absolute; top: -16%; right: -6%; z-index: 8;
+            background: linear-gradient(135deg, #d8a53a, #f6e27a);
+            color: #3a2400; font-size: 11px; font-weight: bold;
+            padding: 2px 7px; border-radius: 9px;
+            box-shadow: 0 0 8px rgba(255, 215, 0, 0.7);
+            pointer-events: none;
         }
-        .is-ultimate .type-base {
-            bottom: -9%; left: 6%; width: 90%; height: 20%;
+
+        #ult-pips {
+            position: absolute; top: -11%; left: 0; width: 100%;
+            display: flex; justify-content: center; gap: 4px; z-index: 7;
         }
+        .pip {
+            width: 10px; height: 10px; border-radius: 50%;
+            background: rgba(255, 255, 255, 0.25);
+            border: 1px solid rgba(255, 230, 150, 0.5);
+        }
+        .pip.on { background: #ffd76a; box-shadow: 0 0 6px #ffd76a; }
+
+        #top-bar {
+            position: static; align-self: flex-end; z-index: 20;
+            display: flex; align-items: center; gap: 8px;
+            background: rgba(20, 10, 30, 0.62);
+            color: #fff; font-size: 11px;
+            padding: 4px 8px; border-radius: 10px;
+            border: 1px solid rgba(255, 255, 255, 0.18);
+            white-space: nowrap;
+        }
+        #close-btn {
+            background: transparent; border: none; color: #fff;
+            font-size: 14px; cursor: pointer; padding: 0 2px;
+        }
+        #close-btn:hover { color: #ffd76a; }
     </style>
 </head>
 <body>
-    <div id="skill-board"></div>
+    <div id="skill-root">
+        <div id="top-bar">
+            <span id="ult-status">激情 0 / 5</span>
+            <button id="close-btn" title="收起技能盘">✕</button>
+        </div>
+        <div id="skill-board"></div>
+    </div>
 
     <script>
         const GLOBAL_ICONS = "icons/";
-        const TYPE_MAP = { "attack": "attack.webp", "debuff": "debuff.webp", "health": "health.webp", "versatile": "versatile.webp" };
+        const TYPE_MAP = {
+            "attack": "attack.webp",
+            "debuff": "debuff.webp",
+            "health": "health.webp",
+            "versatile": "versatile.webp",
+            "buff": "buff.webp",
+            "heal": "health.webp",
+            "support": "versatile.webp",
+            "channel": "channel.webp",
+            "chant": "channel.webp"
+        };
 
         function generateStars(starCount) {
             let html = "";
@@ -87,68 +178,182 @@
             return html;
         }
 
-        window.renderSkills = function(skillsData) {
+        function skillAspect(skill) {
+            if (skill.type === "ultimate") return 194 / 314;
+            const level = Math.min(3, Math.max(1, skill.level || skill.star || 1));
+            if (level === 1) return 168 / 236;
+            if (level === 2) return 180 / 260;
+            return 176 / 260;
+        }
+
+        function generatePips(current, max) {
+            let html = "";
+            for (let i = 0; i < max; i++) {
+                html += `<div class="pip ${i < current ? "on" : ""}"></div>`;
+            }
+            return html;
+        }
+
+        let lastPayload = null;
+
+        // 按窗口真实视口把卡牌缩到刚好放得下：先看宽度，再看高度；极窄时换行
+        function fitSkillBoard() {
+            const payload = lastPayload;
+            const board = document.getElementById("skill-board");
+            if (!payload || !board) return;
+            const skills = payload.skills || [];
+            const count = skills.length;
+            if (!count) return;
+
+            const vw = document.documentElement.clientWidth;
+            const vh = document.documentElement.clientHeight;
+            if (!vw || !vh) return;
+
+            const gap = 16, rowGap = 14;
+            const rootPadX = 16;      // skill-root 左右 padding
+            const chromeH = 56;       // 顶栏 + 间距 + 上下 padding
+            const ratios = skills.map(skillAspect);
+            const ratioSum = ratios.reduce((sum, item) => sum + item, 0) || 0.1;
+
+            let cardH = Math.min(115, Math.max(36, vh - chromeH));
+            const single = (vw - rootPadX - gap * (count - 1)) / ratioSum;
+
+            if (single >= 58) {
+                cardH = Math.min(cardH, single);
+                board.style.width = "";
+            } else {
+                const boardW = Math.max(150, vw - rootPadX);
+                const rowsFor = (h) => {
+                    let rows = 1, used = 0;
+                    for (const ratio of ratios) {
+                        const w = ratio * h;
+                        if (used && used + gap + w > boardW) { rows += 1; used = w; }
+                        else { used += (used ? gap : 0) + w; }
+                    }
+                    return rows;
+                };
+                let rows = rowsFor(58);
+                cardH = Math.min(58, (vh - chromeH - (rows - 1) * rowGap) / rows);
+                // 卡牌变小可能多出一行，迭代几次收敛到刚好放得下
+                for (let i = 0; i < 4; i++) {
+                    rows = rowsFor(cardH);
+                    const fit = (vh - chromeH - (rows - 1) * rowGap) / rows;
+                    if (fit >= cardH) break;
+                    cardH = Math.max(30, fit);
+                }
+                cardH = Math.max(30, cardH);
+                board.style.width = boardW + "px";
+            }
+
+            board.style.setProperty("--card-h", cardH.toFixed(1) + "px");
+        }
+
+        window.addEventListener("resize", fitSkillBoard);
+        window.__fitSkillBoard = fitSkillBoard;
+
+        window.renderSkills = function (payload) {
             const board = document.getElementById("skill-board");
             board.innerHTML = "";
 
-            skillsData.forEach((skill, index) => {
+            const skills = Array.isArray(payload) ? payload : (payload.skills || []);
+            const ultPoints = (payload && payload.ult_points != null) ? payload.ult_points : 0;
+            const ultMax = (payload && payload.ult_max) ? payload.ult_max : 5;
+            const lang = (payload && payload.lang) || "zh";
+            const L = lang === "en"
+                ? { passion: "Passion", enhance: "Enhance", close: "Close skill board" }
+                : { passion: "激情", enhance: "强化", close: "收起技能盘" };
+            window.__skillLang = L;
+
+            // 尺寸由 fitSkillBoard() 按窗口真实视口决定（见下方），这里先清空旧状态
+            board.style.width = "";
+
+            const status = document.getElementById("ult-status");
+            if (status) status.textContent = `${L.passion} ${ultPoints} / ${ultMax}`;
+            const closeBtn = document.getElementById("close-btn");
+            if (closeBtn) closeBtn.title = L.close;
+
+            skills.forEach((skill, index) => {
+                const level = Math.min(3, Math.max(1, skill.level || skill.star || 1));
+                const isUlt = skill.type === "ultimate";
                 let bgName, aspectRatio;
-                
-                // === 核心逻辑：根据星级赋予精确的宽高比 ===
-                if (skill.type === "ultimate") {
+
+                if (isUlt) {
                     bgName = "card_dz.webp";
-                    aspectRatio = "194 / 314"; // 来自 card_dz 的尺寸
+                    aspectRatio = "194 / 314";
                 } else {
-                    bgName = `card00${skill.star}.webp`;
-                    if (skill.star === 1) aspectRatio = "168 / 236"; // card001
-                    else if (skill.star === 2) aspectRatio = "180 / 260"; // card002
-                    else aspectRatio = "176 / 260"; // card003
+                    bgName = `card00${level}.webp`;
+                    if (level === 1) aspectRatio = "168 / 236";
+                    else if (level === 2) aspectRatio = "180 / 260";
+                    else aspectRatio = "176 / 260";
                 }
 
-                let typeBase = skill.type === "ultimate" ? "qm.webp" : "attribute.webp";
-                let typeIcon = skill.type === "ultimate" ? "" : TYPE_MAP[skill.type] || "attack.webp";
-                let isUltClass = skill.type === "ultimate" ? "is-ultimate" : "";
-                // 如果是大招，就不生成星星容器
-                let starsHtml = (skill.type === "ultimate") ? "" : `<div class="star-container">${generateStars(skill.star)}</div>`;
-                // 动态注入 aspect-ratio
-                                const cardHtml = `
-                    <div class="skill-card ${isUltClass}" style="aspect-ratio: ${aspectRatio};" draggable="true" data-index="${index}" data-id="${skill.id}">
+                let typeBase = isUlt ? "qm.webp" : "attribute.webp";
+                let typeIcon = isUlt ? "" : (TYPE_MAP[String(skill.type || "").toLowerCase()] || "attack.webp");
+                let isUltClass = isUlt ? "is-ultimate" : "";
+                let lockedClass = (isUlt && ultPoints < ultMax) ? "is-locked" : "";
+
+                let starsHtml = isUlt ? "" : `<div class="star-container">${generateStars(level)}</div>`;
+                let pipsHtml = isUlt ? `<div id="ult-pips">${generatePips(ultPoints, ultMax)}</div>` : "";
+                let badgeHtml = "";
+
+                const cardHtml = `
+                    <div class="skill-card ${isUltClass} ${lockedClass}" style="aspect-ratio: ${aspectRatio};"
+                         draggable="false" data-index="${index}" data-id="${skill.id}">
                         <div class="layer card-bg" style="background-image: url('${GLOBAL_ICONS}${bgName}');"></div>
                         <div class="layer card-select-bg" style="background-image: url('${GLOBAL_ICONS}card_select.webp');"></div>
-                        
-                        <!-- 这里用 starsHtml 变量替代了原来的星星 -->
                         ${starsHtml}
-
-                        <div class="layer main-icon" style="background-image: url('${skill.icon}');"></div>
-                        
+                        ${pipsHtml}
+                                                <div class="layer main-icon" style="background-image: url('${skill.icon}');"></div>
                         <div class="layer type-base" style="background-image: url('${GLOBAL_ICONS}${typeBase}');"></div>
                         ${typeIcon ? `<div class="layer type-icon" style="background-image: url('${GLOBAL_ICONS}${typeIcon}');"></div>` : ''}
                     </div>
                 `;
                 board.innerHTML += cardHtml;
             });
+
+            lastPayload = payload;
+            fitSkillBoard();
+            requestAnimationFrame(fitSkillBoard);
+            setTimeout(fitSkillBoard, 60);
+            void board.offsetWidth;
             document.querySelectorAll('.skill-card').forEach(card => {
-                card.addEventListener('dragstart', (e) => {
-                    e.dataTransfer.setData("text/plain", card.dataset.id);
-                });
-                // 👇 核心修复 1：加上时间戳，强制每次悬停标题都不一样，解决信号被吞
+                const skill = skills[card.dataset.index] || {};
+                const tip = skill.detail || skill.desc || "";
+                if (tip) card.title = tip;
+
                 card.addEventListener('mouseenter', () => {
                     document.title = "SKILL_HOVER:" + card.dataset.id + ":" + Date.now();
                 });
                 card.addEventListener('click', () => {
-                    document.title = "SKILL_SELECTED:" + card.dataset.id;
+                    // 防止远程桌面/触控的重复 click 事件一次点击放两次
+                    const now = Date.now();
+                    if (card._lastClick && now - card._lastClick < 300) return;
+                    card._lastClick = now;
+                    // 带时间戳，保证连续点同一张卡也能触发 titleChanged
+                    document.title = "SKILL_SELECTED:" + card.dataset.id + ":" + now;
                 });
             });
         };
 
-        // 页面加载后自动执行测试渲染（不再需要按 F12）
+        // 技能释放反馈：kind = cast / cast3 / ult
+        window.skillFeedback = function (skillId, kind) {
+            const card = document.querySelector(`.skill-card[data-id="${skillId}"]`);
+            if (!card) return;
+            const cls = kind === "cast3" ? "cast3" : (kind === "ult" ? "ult" : "cast");
+            card.classList.remove("cast", "cast3", "ult");
+            void card.offsetWidth;   // 强制重排，保证连续点击也能重新播放动画
+            card.classList.add(cls);
+            setTimeout(() => card.classList.remove(cls), 1100);
+        };
+
         window.addEventListener("DOMContentLoaded", () => {
-            renderSkills([
-                { id: "skill1", icon: "characters/315902_pestra/icons/skill1.webp", type: "attack", star: 1 },
-                { id: "skill2", icon: "characters/315902_pestra/icons/skill2.webp", type: "debuff", star: 2 },
-                { id: "skill3", icon: "characters/315902_pestra/icons/skill1.webp", type: "health", star: 3 }, // 模拟3星
-                { id: "unique", icon: "characters/315902_pestra/icons/unique.webp", type: "ultimate", star: 3 }
-            ]);
+            const closeBtn = document.getElementById("close-btn");
+            if (closeBtn) {
+                closeBtn.addEventListener('click', () => {
+                    document.title = "SKILL_CLOSE";
+                });
+            }
+            // 实际内容由主程序 update_and_show 注入，这里保持空盘。
         });
     </script>
 </body>
