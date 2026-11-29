@@ -6,7 +6,6 @@
 uttu.merui.net，感谢八咫烏_Merui大大！  
 还有PySide6 (LGPL-3.0)  
 Pygame (LGPL-2.1)  
-Playwright (Apache-2.0)  
 Spine Runtimes (Spine Runtimes License)  
 它们构建起这个程序的基础。  
 还有大肥鱼……  
