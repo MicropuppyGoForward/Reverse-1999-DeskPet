@@ -1075,7 +1075,7 @@ class PanelWindow(QMainWindow):
         about_text = """
         <h2>🦋 重返未来 1999 - 桌面宠物</h2>
         <p><b>制作人：</b> Micropuppy （GitHub主页：https://github.com/MicropuppyGoForward/）</p>
-        <p><b>版本：</b> v2.0.0</p>
+        <p><b>版本：</b> v2.1.0</p>
 
         <h3>💡 项目简介</h3>
         <p>这是一个基于 PySide6 + Spine Runtimes 开发的开源同人桌宠项目。</p>
