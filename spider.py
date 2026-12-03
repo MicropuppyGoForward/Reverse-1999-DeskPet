@@ -10,6 +10,7 @@ from urllib.parse import quote
 from concurrent.futures import ThreadPoolExecutor
 
 import persona
+import app_paths
 def get_base_dir():
     """获取程序所在的绝对根目录（兼容打包和源码运行）"""
     if getattr(sys, 'frozen', False):
@@ -28,7 +29,7 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 CHAR_URL_BASE = ""
 CHAR_NAME = "unknown"
 try:
-    with open(os.path.join(BASE_DIR, 'setting.txt'), 'r', encoding='utf-8') as f:
+    with open(app_paths.setting_path(), 'r', encoding='utf-8') as f:
         lines = f.readlines()
     if len(lines) >= 2:
         # 🎯 核心：取第二行作为 URL

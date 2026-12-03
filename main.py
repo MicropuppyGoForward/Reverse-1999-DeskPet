@@ -31,6 +31,24 @@ class SafeStream:
 sys.stdout = SafeStream(sys.stdout)
 sys.stderr = SafeStream(sys.stderr)
 
+# WebGL 兜底：新版 Chromium 默认禁止软件 WebGL，全新虚拟机（无 GPU 驱动）会渲染失败。
+# 这里允许 SwiftShader 软件渲染；如仍失败，可设环境变量 REVERSE1999_FORCE_SOFTWARE_GL=1 强制走软件 ANGLE。
+def _setup_webgl_flags():
+    try:
+        existing = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+    except Exception:
+        existing = ""
+    wanted = ["--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]
+    if os.environ.get("REVERSE1999_FORCE_SOFTWARE_GL") == "1":
+        wanted += ["--use-angle=swiftshader", "--disable-gpu-sandbox"]
+    parts = existing.split()
+    for flag in wanted:
+        if flag not in parts:
+            parts.append(flag)
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(parts).strip()
+
+_setup_webgl_flags()
+
 import threading,requests
 import http.server
 import socketserver
@@ -40,8 +58,10 @@ import json
 import shutil
 import time
 import pygame
+import app_paths
 import persona
 import i18n
+import secretbox
 from datetime import datetime
 from PySide6.QtCore import Qt, QUrl, QPoint, QTimer, Signal, QThread
 from PySide6.QtGui import QColor, QAction, QIcon, QRegion
@@ -55,6 +75,13 @@ PORT = 8000
 SLEEP_THRESHOLD, LONG_PRESS_MS, IDLE_CHAT_INTERVAL, ACTION_INTERVAL, DEFAULT_CHAR = 120, 500, 45, 30, ""
 WINDOW_WIDTH, WINDOW_HEIGHT = 200, 320 # 👈 新增：默认大小兜底
 AI_API_KEY = ""
+
+# 配置迁移到独立数据目录，并把明文 Key 升级为 DPAPI 密文
+try:
+    DATA_DIR = app_paths.ensure_ready()
+except Exception as exc:
+    DATA_DIR = BASE_DIR
+    print(f"⚠️ 配置目录初始化失败，回退到程序目录: {exc}")
 
 # ================= AI 对话配置（ai_config.json 优先，setting.txt 第 3 行兜底） =================
 AI_PRESETS = {
@@ -83,9 +110,9 @@ AI_ERROR_TEXT = {
 
 
 def load_ai_config():
-    """读取 ai_config.json；缺字段时用默认值补齐。"""
+    """读取 ai_config.json；缺字段时用默认值补齐，Key 自动解密。"""
     cfg = dict(AI_DEFAULT_CONFIG)
-    path = os.path.join(BASE_DIR, "ai_config.json")
+    path = app_paths.ai_config_path()
     if os.path.exists(path):
         try:
             with open(path, "r", encoding="utf-8") as f:
@@ -95,14 +122,16 @@ def load_ai_config():
                     cfg[key] = saved[key]
         except Exception as e:
             print(f"⚠️ 读取 ai_config.json 失败，使用默认 AI 配置: {e}")
+    if cfg.get("api_key"):
+        cfg["api_key"] = secretbox.decode(cfg["api_key"])
     return cfg
 
 
 # 🎯 修复 2：如果 setting.txt 不存在，自动生成默认文件，防止闪退
-setting_path = os.path.join(BASE_DIR, 'setting.txt')
+setting_path = app_paths.setting_path()
 try:
     if os.path.exists(setting_path):
-        with open(os.path.join(BASE_DIR, 'setting.txt'), 'r', encoding='utf-8') as f:
+        with open(setting_path, 'r', encoding='utf-8') as f:
             lines = f.readlines()
             if lines:
                 arg = lines[0].strip().split(',')
@@ -116,7 +145,7 @@ try:
                 if len(arg) > 5: WINDOW_WIDTH = int(arg[5])
                 if len(arg) > 6: WINDOW_HEIGHT = int(arg[6])
                 if len(lines) > 2:
-                    AI_API_KEY = lines[2].strip()
+                    AI_API_KEY = secretbox.decode(lines[2].strip())
     else:
         print("未找到 setting.txt，自动生成默认配置。")
         with open(setting_path, 'w', encoding='utf-8') as f:
@@ -548,7 +577,7 @@ class DesktopPet(QMainWindow):
         self.ULT_MAX = 5
 
         # 👇 语言配置（语音/字幕/界面三层可独立切换）
-        self.app_config = i18n.load_app_config(BASE_DIR)
+        self.app_config = i18n.load_app_config(DATA_DIR)
         self.voice_lang = self.app_config.get("voice_lang") or "zh"
         self.subtitle_lang = self.app_config.get("subtitle_lang") or "zh"
         self.ui_lang = self.app_config.get("ui_lang") or "zh"
@@ -968,7 +997,7 @@ class DesktopPet(QMainWindow):
 
         self.sound_cache.clear()
         self.sound_lang_cache = {}
-        self.app_config = i18n.load_app_config(BASE_DIR)
+        self.app_config = i18n.load_app_config(DATA_DIR)
         self.voice_lang = self.app_config.get("voice_lang") or "zh"
         self.subtitle_lang = self.app_config.get("subtitle_lang") or "zh"
         self.ui_lang = self.app_config.get("ui_lang") or "zh"

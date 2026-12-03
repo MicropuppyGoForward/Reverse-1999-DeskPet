@@ -9,6 +9,8 @@
 import json
 import os
 
+import app_paths
+
 APP_CONFIG_NAME = "app_config.json"
 
 APP_DEFAULTS = {
@@ -85,6 +87,9 @@ _STRINGS = {
         # 面板 - 角色库
         "char_list": "已安装角色",
         "default_badge": "⭐ 默认启动",
+        "key_decrypt_failed": "⚠️ Key 无法解密（可能来自其他电脑/用户），请重新填写",
+        "key_save_failed": "API Key 保存失败：系统加密不可用或配置目录不可写。",
+        "data_dir_hint": "配置保存在：{path}",
         "char_name": "角色名",
         "char_scale": "显示比例",
         "btn_save_scale": "💾 保存比例",
@@ -265,6 +270,9 @@ _STRINGS = {
         "tab_installer": "📥 Installer",
         "char_list": "Installed characters",
         "default_badge": "⭐ Default",
+        "key_decrypt_failed": "⚠️ Key cannot be decrypted on this account. Please enter it again.",
+        "key_save_failed": "Failed to save the API key: encryption unavailable or config folder is not writable.",
+        "data_dir_hint": "Config folder: {path}",
         "char_name": "Character",
         "char_scale": "Scale",
         "btn_save_scale": "💾 Save scale",
@@ -419,7 +427,7 @@ def normalize_app_config(raw):
     return cfg
 
 
-def mark_oobe_done(base_dir, version=1):
+def mark_oobe_done(base_dir=None, version=1):
     from datetime import datetime
     cfg = load_app_config(base_dir)
     cfg["oobe_done"] = True
@@ -428,8 +436,13 @@ def mark_oobe_done(base_dir, version=1):
     return save_app_config(base_dir, cfg)
 
 
-def load_app_config(base_dir):
-    path = os.path.join(base_dir, APP_CONFIG_NAME)
+def _config_dir(base_dir=None):
+    """未指定时使用独立数据目录，避免把配置留在安装目录。"""
+    return base_dir or app_paths.data_dir()
+
+
+def load_app_config(base_dir=None):
+    path = os.path.join(_config_dir(base_dir), APP_CONFIG_NAME)
     if not os.path.exists(path):
         return dict(APP_DEFAULTS)
     try:
@@ -440,8 +453,9 @@ def load_app_config(base_dir):
 
 
 def save_app_config(base_dir, cfg):
-    path = os.path.join(base_dir, APP_CONFIG_NAME)
+    path = os.path.join(_config_dir(base_dir), APP_CONFIG_NAME)
     data = normalize_app_config(cfg)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
     return data

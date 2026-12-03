@@ -6,6 +6,9 @@ import json
 import persona
 import i18n
 import tone
+import app_paths
+import secretbox
+from version import APP_VERSION
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                                QHBoxLayout, QTabWidget, QListWidget, QListWidgetItem,
                                QLabel, QPushButton, QSpinBox, QDoubleSpinBox, QFormLayout,
@@ -49,17 +52,25 @@ sys.stderr = SafeStream(sys.stderr)
 PREF_FILE = "preference.txt"
 CHAR_DIR = "characters"
 
+# 配置统一放在数据目录：升级/卸载不丢，Key 用 DPAPI 加密
+try:
+    DATA_DIR = app_paths.ensure_ready()
+except Exception as _e:
+    DATA_DIR = BASE_DIR
+    print(f"⚠️ 配置目录初始化失败，回退到程序目录: {_e}")
+
 # 首次启动时 spider / main 都依赖 setting.txt，这里先兜底创建一份默认配置
-_SETTING_PATH = os.path.join(BASE_DIR, "setting.txt")
-if not os.path.exists(_SETTING_PATH):
+if not os.path.exists(app_paths.setting_path()):
     try:
-        with open(_SETTING_PATH, "w", encoding="utf-8") as _f:
-            _f.write("120,500,45,30,,210,260\nhttps://uttu.merui.net/profiles/regulus/\n\n")
+        app_paths.write_setting_lines([
+            "120,500,45,30,,210,260",
+            "https://uttu.merui.net/profiles/regulus/",
+            "",
+        ])
     except Exception as _e:
         print(f"⚠️ 创建 setting.txt 失败: {_e}")
 
 # ================= AI 对话配置 =================
-AI_CONFIG_PATH = os.path.join(BASE_DIR, "ai_config.json")
 AI_PRESETS = {
     "bigmodel": {"label": "智谱 BigModel（国内，glm-4-flash）",
                  "base_url": "https://open.bigmodel.cn/api/paas/v4", "model": "glm-4-flash"},
@@ -79,25 +90,35 @@ AI_DEFAULT_CONFIG = {
 
 
 def load_ai_config():
-    """读取 ai_config.json，缺失字段用默认值补齐。"""
+    """读取 ai_config.json，缺失字段用默认值补齐，Key 自动解密。"""
     cfg = dict(AI_DEFAULT_CONFIG)
-    if os.path.exists(AI_CONFIG_PATH):
+    path = app_paths.ai_config_path()
+    if os.path.exists(path):
         try:
-            with open(AI_CONFIG_PATH, "r", encoding="utf-8") as f:
+            with open(path, "r", encoding="utf-8") as f:
                 saved = json.load(f)
             for key in cfg:
                 if key in saved and saved[key] not in (None, ""):
                     cfg[key] = saved[key]
         except Exception as e:
             print(f"⚠️ 读取 ai_config.json 失败: {e}")
+    if cfg.get("api_key"):
+        cfg["api_key"] = secretbox.decode(cfg["api_key"])
     return cfg
 
 
 def save_ai_config(cfg):
-    """写入 ai_config.json。"""
+    """写入 ai_config.json；API Key 用 DPAPI 加密后落盘。"""
+    data = dict(cfg)
     try:
-        with open(AI_CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=4)
+        if data.get("api_key"):
+            data["api_key"] = secretbox.protect(data["api_key"])
+    except Exception as e:
+        print(f"⚠️ API Key 加密失败，已取消保存: {e}")
+        return False
+    try:
+        with open(app_paths.ai_config_path(), "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=4)
         return True
     except Exception as e:
         print(f"⚠️ 写入 ai_config.json 失败: {e}")
@@ -362,12 +383,12 @@ class ToneJob(QThread):
                 return
 
             cfg = load_ai_config()
-            if not cfg.get("api_key") and os.path.exists("setting.txt"):
+            if not cfg.get("api_key") and os.path.exists(app_paths.setting_path()):
                 try:
-                    with open("setting.txt", "r", encoding="utf-8") as f:
+                    with open(app_paths.setting_path(), "r", encoding="utf-8") as f:
                         lines = f.readlines()
                     if len(lines) > 2:
-                        cfg["api_key"] = lines[2].strip()
+                        cfg["api_key"] = secretbox.decode(lines[2].strip())
                 except Exception:
                     pass
 
@@ -686,7 +707,7 @@ def has_installed_characters():
 
 
 def needs_oobe():
-    cfg = i18n.load_app_config(BASE_DIR)
+    cfg = i18n.load_app_config(DATA_DIR)
     return not bool(cfg.get("oobe_done"))
 
 
@@ -697,7 +718,7 @@ class OobeWizard(QDialog):
         super().__init__(parent)
         self.setWindowTitle(i18n.t("oobe_title"))
         self.resize(620, 520)
-        self.app_config = i18n.load_app_config(BASE_DIR)
+        self.app_config = i18n.load_app_config(DATA_DIR)
         i18n.set_lang(self.app_config.get("ui_lang") or "zh")
         self.install_job = None
         self.installed_any = False
@@ -935,22 +956,29 @@ class OobeWizard(QDialog):
         self.app_config["ui_lang"] = self.combo_ui_lang.currentData() or "zh"
         self.app_config["voice_lang"] = self.combo_voice_lang.currentData() or "zh"
         self.app_config["subtitle_lang"] = self.combo_subtitle_lang.currentData() or "zh"
-        i18n.save_app_config(BASE_DIR, self.app_config)
+        i18n.save_app_config(DATA_DIR, self.app_config)
         i18n.set_lang(self.app_config["ui_lang"])
         cfg = self._ai_cfg()
         if cfg["api_key"]:
-            save_ai_config(cfg)
+            if not save_ai_config(cfg):
+                QMessageBox.critical(self, i18n.t("error"), i18n.t("key_save_failed"))
+                return
             try:
-                with open("setting.txt", "r", encoding="utf-8") as f:
+                token = secretbox.protect(cfg["api_key"])
+            except Exception:
+                QMessageBox.critical(self, i18n.t("error"), i18n.t("key_save_failed"))
+                return
+            try:
+                with open(app_paths.setting_path(), "r", encoding="utf-8") as f:
                     lines = f.readlines()
             except Exception:
                 lines = []
             while len(lines) < 3:
                 lines.append("\n")
-            lines[2] = cfg["api_key"] + "\n"
-            with open("setting.txt", "w", encoding="utf-8") as f:
+            lines[2] = token + "\n"
+            with open(app_paths.setting_path(), "w", encoding="utf-8") as f:
                 f.writelines(lines)
-        i18n.mark_oobe_done(BASE_DIR, 1)
+        i18n.mark_oobe_done(DATA_DIR, 1)
         self.accept()
 
     def closeEvent(self, event):
@@ -970,7 +998,7 @@ class PanelWindow(QMainWindow):
             print("✅ 窗口图标加载成功")
         else:
             print("⚠️ 找不到图标文件 icon.png")
-        self.app_config = i18n.load_app_config(BASE_DIR)
+        self.app_config = i18n.load_app_config(DATA_DIR)
         i18n.set_lang(self.app_config.get("ui_lang") or "zh")
         self.setWindowTitle(i18n.t("app_title"))
         self.resize(800, 600)
@@ -1072,10 +1100,10 @@ class PanelWindow(QMainWindow):
             QApplication.quit()
 
     def show_about_dialog(self):
-        about_text = """
+        about_text = f"""
         <h2>🦋 重返未来 1999 - 桌面宠物</h2>
         <p><b>制作人：</b> Micropuppy （GitHub主页：https://github.com/MicropuppyGoForward/）</p>
-        <p><b>版本：</b> v2.1.0</p>
+        <p><b>版本：</b> v{APP_VERSION}</p>
 
         <h3>💡 项目简介</h3>
         <p>这是一个基于 PySide6 + Spine Runtimes 开发的开源同人桌宠项目。</p>
@@ -1202,8 +1230,8 @@ class PanelWindow(QMainWindow):
     def _read_default_character(self):
         """读取 setting.txt 第一行第 5 个字段（默认启动角色）。"""
         try:
-            if os.path.exists('setting.txt'):
-                with open('setting.txt', 'r', encoding='utf-8') as f:
+            if os.path.exists(app_paths.setting_path()):
+                with open(app_paths.setting_path(), 'r', encoding='utf-8') as f:
                     lines = f.readlines()
                 if lines:
                     arg = lines[0].strip().split(',')
@@ -1438,8 +1466,8 @@ class PanelWindow(QMainWindow):
 
         url_line = ""
         api_key = ""
-        if os.path.exists('setting.txt'):
-            with open('setting.txt', 'r', encoding='utf-8') as f:
+        if os.path.exists(app_paths.setting_path()):
+            with open(app_paths.setting_path(), 'r', encoding='utf-8') as f:
                 lines = f.readlines()
                 if len(lines) > 1: url_line = lines[1].strip()
                 if len(lines) > 2: api_key = lines[2].strip()  # 👈 取出
@@ -1458,7 +1486,7 @@ class PanelWindow(QMainWindow):
             arg.append("200" if len(arg) == 5 else "320")
 
         arg[4] = char_name  # 替换角色名
-        with open('setting.txt', 'w', encoding='utf-8') as f:
+        with open(app_paths.setting_path(), 'w', encoding='utf-8') as f:
             f.write(f"{','.join(arg)}\n{url_line}\n{api_key}\n") # 👈 写入三行
 
         self.refresh_character_list()
@@ -1470,9 +1498,9 @@ class PanelWindow(QMainWindow):
     def _clear_default_character(self):
         """默认角色被删除时清空 setting.txt 第 5 字段，避免桌宠启动找不到角色。"""
         try:
-            if not os.path.exists('setting.txt'):
+            if not os.path.exists(app_paths.setting_path()):
                 return
-            with open('setting.txt', 'r', encoding='utf-8') as f:
+            with open(app_paths.setting_path(), 'r', encoding='utf-8') as f:
                 lines = f.readlines()
             if not lines:
                 return
@@ -1481,7 +1509,7 @@ class PanelWindow(QMainWindow):
                 arg[4] = ""
             url_line = lines[1].strip() if len(lines) > 1 else ""
             api_key = lines[2].strip() if len(lines) > 2 else ""
-            with open('setting.txt', 'w', encoding='utf-8') as f:
+            with open(app_paths.setting_path(), 'w', encoding='utf-8') as f:
                 f.write(f"{','.join(arg)}\n{url_line}\n{api_key}\n")
         except Exception:
             pass
@@ -1633,6 +1661,11 @@ class PanelWindow(QMainWindow):
         ai_group.setLayout(ai_form)
         layout.addWidget(ai_group)
 
+        lbl_data_dir = QLabel(i18n.t("data_dir_hint", path=app_paths.data_dir()))
+        lbl_data_dir.setWordWrap(True)
+        lbl_data_dir.setStyleSheet("color:#888; font-size:11px;")
+        layout.addWidget(lbl_data_dir)
+
         ai_btn_layout = QHBoxLayout()
         self.btn_test_ai = QPushButton(i18n.t("btn_test_ai"))
         self.btn_test_ai.clicked.connect(self.test_ai_connection)
@@ -1653,7 +1686,7 @@ class PanelWindow(QMainWindow):
     def rerun_oobe(self):
         wizard = OobeWizard(self)
         wizard.exec()
-        self.app_config = i18n.load_app_config(BASE_DIR)
+        self.app_config = i18n.load_app_config(DATA_DIR)
         self.load_settings_to_ui()
         self.refresh_character_list()
 
@@ -1685,8 +1718,8 @@ class PanelWindow(QMainWindow):
         (QMessageBox.information if ok else QMessageBox.warning)(self, "测试结果", message)
 
     def load_settings_to_ui(self):
-        if not os.path.exists('setting.txt'): return
-        with open('setting.txt', 'r', encoding='utf-8') as f:
+        if not os.path.exists(app_paths.setting_path()): return
+        with open(app_paths.setting_path(), 'r', encoding='utf-8') as f:
             lines = f.readlines()
             if lines:
                 arg = lines[0].strip().split(',')
@@ -1702,12 +1735,12 @@ class PanelWindow(QMainWindow):
 
         # AI 配置（旧用户 Key 仍在 setting.txt 第三行）
         cfg = load_ai_config()
-        if not cfg.get("api_key") and os.path.exists('setting.txt'):
+        if not cfg.get("api_key") and os.path.exists(app_paths.setting_path()):
             try:
-                with open('setting.txt', 'r', encoding='utf-8') as f:
+                with open(app_paths.setting_path(), 'r', encoding='utf-8') as f:
                     lines = f.readlines()
                 if len(lines) > 2:
-                    cfg["api_key"] = lines[2].strip()
+                    cfg["api_key"] = secretbox.decode(lines[2].strip())
             except Exception:
                 pass
 
@@ -1716,13 +1749,19 @@ class PanelWindow(QMainWindow):
         if index >= 0:
             self.combo_preset.setCurrentIndex(index)
         self.combo_preset.blockSignals(False)
+        raw_ai = app_paths.read_json(app_paths.ai_config_path(), {}) or {}
+        stored_key = raw_ai.get("api_key") if isinstance(raw_ai, dict) else ""
+        if stored_key and secretbox.is_encrypted(stored_key) and not cfg.get("api_key"):
+            self.input_ai_key.setPlaceholderText(i18n.t("key_decrypt_failed"))
+        else:
+            self.input_ai_key.setPlaceholderText(i18n.t("ai_key_placeholder") if i18n.has("ai_key_placeholder") else "")
         self.input_ai_key.setText(cfg.get("api_key") or "")
         self.input_base_url.setText(cfg.get("base_url") or "")
         self.input_model.setText(cfg.get("model") or "")
         self.spin_history.setValue(max(1, int(cfg.get("history_turns", 8))))
         self.check_stream.setChecked(bool(cfg.get("stream", True)))
 
-        app = i18n.load_app_config(BASE_DIR)
+        app = i18n.load_app_config(DATA_DIR)
         for combo, key in ((self.combo_ui_lang, "ui_lang"),
                            (self.combo_voice_lang, "voice_lang"),
                            (self.combo_subtitle_lang, "subtitle_lang")):
@@ -1735,8 +1774,8 @@ class PanelWindow(QMainWindow):
         url_line = "https://uttu.merui.net/profiles/regulus/"
         api_key = ""  # 👈 新增
 
-        if os.path.exists('setting.txt'):
-            with open('setting.txt', 'r', encoding='utf-8') as f:
+        if os.path.exists(app_paths.setting_path()):
+            with open(app_paths.setting_path(), 'r', encoding='utf-8') as f:
                 lines = f.readlines()
                 if len(lines) > 0:
                     arg = lines[0].strip().split(',')
@@ -1763,18 +1802,25 @@ class PanelWindow(QMainWindow):
             "history_turns": self.spin_history.value(),
             "stream": self.check_stream.isChecked(),
         }
-        save_ai_config(ai_cfg)
-        app_cfg = i18n.load_app_config(BASE_DIR)
+        if not save_ai_config(ai_cfg):
+            QMessageBox.critical(self, i18n.t("error"), i18n.t("key_save_failed"))
+            return
+        app_cfg = i18n.load_app_config(DATA_DIR)
         app_cfg.update({
             "ui_lang": self.combo_ui_lang.currentData() or "zh",
             "voice_lang": self.combo_voice_lang.currentData() or "zh",
             "subtitle_lang": self.combo_subtitle_lang.currentData() or "zh",
         })
-        i18n.save_app_config(BASE_DIR, app_cfg)
+        i18n.save_app_config(DATA_DIR, app_cfg)
+        api_key = ""
         if ai_cfg["api_key"]:
-            api_key = ai_cfg["api_key"]  # 第三行继续保存 Key，兼容旧版本
+            try:
+                api_key = secretbox.protect(ai_cfg["api_key"])
+            except Exception as exc:
+                print(f"⚠️ API Key 加密失败: {exc}")
+                api_key = ""
 
-        with open('setting.txt', 'w', encoding='utf-8') as f:
+        with open(app_paths.setting_path(), 'w', encoding='utf-8') as f:
             f.write(f"{line1}\n{url_line}\n{api_key}\n")  # 👈 写入三行
         QMessageBox.information(self, i18n.t("success"), i18n.t("settings_saved"))
     # ================= 3. 安装向导 =================
@@ -2030,6 +2076,28 @@ class PanelWindow(QMainWindow):
         """桌宠进程发生崩溃时触发"""
         print(f"桌宠进程发生错误: {error}")
 if __name__ == '__main__':
+    if "--cleanup-uninstall" in sys.argv:
+        import uninstall_cleanup
+
+        version_arg = APP_VERSION
+        if "--version" in sys.argv:
+            try:
+                version_arg = sys.argv[sys.argv.index("--version") + 1]
+            except Exception:
+                pass
+        dry_run = "--dry-run" in sys.argv
+        log_lines = []
+        deleted = uninstall_cleanup.clean_uninstall_entries(
+            version=version_arg,
+            dry_run=dry_run,
+            log=lambda msg: (log_lines.append(msg), print(msg)),
+        )
+        try:
+            uninstall_cleanup._log_line(f"[{version_arg}] finished, deleted={deleted}, dry_run={dry_run}")
+        except Exception:
+            pass
+        sys.exit(0)
+
     if len(sys.argv) > 1 and sys.argv[1] == "--run-pet":
         import main
 
