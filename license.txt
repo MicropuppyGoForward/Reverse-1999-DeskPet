@@ -38,8 +38,6 @@ PySide6 (LGPL-3.0)
 
 Pygame (LGPL-2.1)
 
-Playwright (Apache-2.0)
-
 Spine Runtimes (Spine Runtimes License)
 
 uttu.merui.net (数据资源站，感谢其无私的粉丝奉献)
