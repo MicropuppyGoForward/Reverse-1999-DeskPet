@@ -226,6 +226,37 @@ def ensure_web_assets():
 
 
 class SafeHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
+    # HTTP 只放行舞台静态资源；配置、userdata、vendor 等一律 404
+    ALLOWED_FILES = {name.lower() for name in WEB_ASSETS}
+    ALLOWED_DIRS = ("characters", "icons")
+
+    def _allowed(self, target):
+        try:
+            real = os.path.realpath(target)
+        except (OSError, ValueError):
+            return False
+        if not os.path.isfile(real):
+            return False
+        for name in self.ALLOWED_FILES:
+            expected = os.path.realpath(os.path.join(self.directory, name))
+            if os.path.normcase(real) == os.path.normcase(expected):
+                return True
+        for name in self.ALLOWED_DIRS:
+            root = os.path.realpath(os.path.join(self.directory, name))
+            try:
+                rel = os.path.relpath(real, root)
+            except ValueError:
+                continue
+            if rel != "." and not rel.startswith(".." + os.sep) and not os.path.isabs(rel):
+                return True
+        return False
+
+    def send_head(self):
+        if not self._allowed(super().translate_path(self.path)):
+            self.send_error(404, "Not Found")
+            return None
+        return super().send_head()
+
     def log_message(self, format, *args):
         pass
 
@@ -250,7 +281,8 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
 
 def start_server():
     os.chdir(BASE_DIR) # 确保 HTTP 服务器在根目录启动
-    with ThreadingHTTPServer(("", PORT), SafeHTTPRequestHandler) as httpd:
+    # 仅回环：站点根目录含配置与素材，不能暴露到局域网
+    with ThreadingHTTPServer(("127.0.0.1", PORT), SafeHTTPRequestHandler) as httpd:
         httpd.serve_forever()
 
 
@@ -271,7 +303,7 @@ class SkillBoardWindow(QWidget):
         self.web_view.page().setBackgroundColor(Qt.transparent)
         self.web_view.page().settings().setAttribute(QWebEngineSettings.LocalContentCanAccessFileUrls, True)
         self.web_view.titleChanged.connect(self.on_title_changed)
-        self.web_view.load(QUrl(f"http://localhost:{PORT}/skill_ui.html"))
+        self.web_view.load(QUrl(f"http://127.0.0.1:{PORT}/skill_ui.html"))
         self.web_view.loadFinished.connect(self.on_first_load_finished)
         self.is_loaded = False
 
@@ -587,6 +619,14 @@ class DesktopPet(QMainWindow):
         self.available_animations = []
         self.skills_data = []
         self.is_switching = False
+        # 尤提姆登场：启动时先以尤提姆 born/idle 待机，首次互动后 jump 变回本体
+        self.udimo_active = False
+        self._page_udimo_pending = False
+        self._animations_ready = False
+        self._born_done = False
+        self._switch_token = 0
+        self._switch_started_at = 0.0
+        self._press_was_udimo = False
         self.long_press_triggered = False
         self.chat_history = {}
         self.lore = None
@@ -908,6 +948,34 @@ class DesktopPet(QMainWindow):
     def on_page_ready(self, title):
         if title == "READY":
             self.fetch_animations()
+        elif title == "UDIMO_READY":
+            self.udimo_active = True
+            self._page_udimo_pending = True
+            self.is_switching = False
+        elif title == "UDIMO_FAILED":
+            self.udimo_active = False
+            self._page_udimo_pending = False
+            self._maybe_play_born()
+        elif title == "TRANSFORMED":
+            if self.is_switching:
+                # 旧角色在切换途中完成的变身回执：不能打断切换状态机
+                return
+            self.udimo_active = False
+            self._page_udimo_pending = False
+            # 变身完成，网页已切到本体：同步本体的动作列表/技能盘数据
+            self.fetch_animations()
+            # 变身的 born 动画由网页在换人瞬间起播，这里只补上 born 语音
+            if not self._born_done:
+                self._born_done = True
+                self.play_action_voice("born")
+            self.idle_seconds = 0
+            self.next_walk_at = time.time() + random.uniform(20, 45)
+        elif title == "PRELOAD_READY":
+            token = self._switch_token
+            delay = max(0, 700 - int((time.time() - self._switch_started_at) * 1000))
+            QTimer.singleShot(delay, lambda t=token: self._activate_preloaded(t))
+        elif title == "PRELOAD_ERROR":
+            self._preload_failed()
         elif title == "SUBTITLE:1":
             self.subtitle_collapse_timer.stop()
             self.set_stage_expanded(True)
@@ -991,11 +1059,12 @@ class DesktopPet(QMainWindow):
             print("⚠️ 还没有安装任何角色，请先在控制面板里安装。")
             QTimer.singleShot(800, self.show_panel)
 
-    def load_character(self, char_name):
+    def load_character(self, char_name, reload_page=True):
         self.stop_walk("load")
         self.audio_end_time = 0
         self.audio_priority = 0
         self._last_voice_name = ""
+        self._last_voice_at = 0.0
         self.current_char = char_name
         char_dir = os.path.join("characters", char_name)
         self.char_dir = char_dir
@@ -1054,14 +1123,23 @@ class DesktopPet(QMainWindow):
                               if os.path.splitext(skel_file)[0] + ".atlas" in atlases
                               else (sorted(atlases)[0] if atlases else ""))
 
+        udimo = self._resolve_udimo(char_name, char_dir)
+        self._begin_character_session(udimo)
         if skel_file and atlas_file:
             skel_url = f"characters/{char_name}/{skel_file}"
             atlas_url = f"characters/{char_name}/{atlas_file}"
             char_scale = self.char_config.get("scale", 0.45)
-            self.set_stage_expanded(False)
-            self.web_view.load(
-                QUrl(f"http://localhost:{PORT}/index.html?skel={skel_url}&atlas={atlas_url}"
-                     f"&scale={char_scale}&stage={self.stage_height}"))
+            if reload_page:
+                self.set_stage_expanded(False)
+                query = (f"skel={skel_url}&atlas={atlas_url}"
+                         f"&scale={char_scale}&stage={self.stage_height}")
+                if udimo:
+                    query += (f"&udimo_skel={udimo['skel']}"
+                              f"&udimo_atlas={udimo['atlas']}")
+                self.web_view.load(
+                    QUrl(f"http://127.0.0.1:{PORT}/index.html?{query}"))
+            else:
+                self._preload_character_page(char_scale, skel_url, atlas_url, udimo)
         else:
             self.is_switching = False
             return
@@ -1119,6 +1197,19 @@ class DesktopPet(QMainWindow):
                     self.subtitle_cache = json.load(f)
             except Exception as e:
                 print(f"⚠️ 读取字幕文件失败: {e}")
+        # 皮肤共享了默认皮肤的语音文件时，字幕也可能只在默认皮肤里
+        base_name = self.char_config.get("base")
+        if isinstance(base_name, str) and base_name and base_name != char_name:
+            base_subs_path = os.path.join("characters", base_name, "subtitles.json")
+            if os.path.exists(base_subs_path):
+                try:
+                    with open(base_subs_path, 'r', encoding='utf-8') as f:
+                        base_subs = json.load(f)
+                    if isinstance(base_subs, dict):
+                        for key, value in base_subs.items():
+                            self.subtitle_cache.setdefault(key, value)
+                except Exception:
+                    pass
 
         # 👇 新增：加载角色故事/档案人设（没有 lore.json 时自动回退字幕）
         self.lore = persona.load_lore(char_dir, self.char_config)
@@ -1136,11 +1227,103 @@ class DesktopPet(QMainWindow):
                 self.tray_icon.setIcon(QIcon(headicon_path))
             self.tray_icon.setToolTip(i18n.t("tray_tooltip", name=char_name))
 
-    def fetch_animations(self):
-        self.web_view.page().runJavaScript("JSON.stringify(window.availableAnimations || [])",
-                                           self.on_animations_fetched)
+    @staticmethod
+    def _safe_udimo_id(value):
+        text = str(value or "").strip()
+        return text if re.fullmatch(r"[A-Za-z0-9_-]{1,32}", text) else ""
 
-    def on_animations_fetched(self, result):
+    def _resolve_udimo(self, char_name, char_dir):
+        """从 config.json 的 udimo 字段解析尤提姆模型 URL；文件缺失或非法时返回 None。"""
+        info = self.char_config.get("udimo")
+        if not isinstance(info, dict):
+            return None
+        uid = self._safe_udimo_id(info.get("id"))
+        if not uid:
+            return None
+        skel = str(info.get("skel") or f"udimo/{uid}.skel").replace("\\", "/")
+        atlas = str(info.get("atlas") or f"udimo/{uid}.atlas").replace("\\", "/")
+        for rel in (skel, atlas):
+            norm = os.path.normpath(rel).replace("\\", "/")
+            if norm.startswith("../") or os.path.isabs(norm):
+                return None
+        if not (os.path.isfile(os.path.join(char_dir, skel))
+                and os.path.isfile(os.path.join(char_dir, atlas))):
+            return None
+        return {
+            "id": uid,
+            "skel": f"characters/{char_name}/{skel}",
+            "atlas": f"characters/{char_name}/{atlas}",
+        }
+
+    def _begin_character_session(self, udimo):
+        self.udimo_active = False
+        self._page_udimo_pending = bool(udimo)
+        self._animations_ready = False
+        self._born_done = False
+        self.idle_seconds = 0
+
+    @property
+    def _in_udimo_mode(self):
+        return self.udimo_active or self._page_udimo_pending
+
+    def _preload_character_page(self, scale, skel_url, atlas_url, udimo):
+        """切换角色时在旧页面预载新模型，避免整页重载卡顿。"""
+        payload = {"skel": skel_url, "atlas": atlas_url, "scale": scale}
+        if udimo:
+            payload["udimoSkel"] = udimo["skel"]
+            payload["udimoAtlas"] = udimo["atlas"]
+        self._switch_token += 1
+        token = self._switch_token
+        self._switch_started_at = time.time()
+        self.play_js(f"window.preloadCharacter({json.dumps(payload)})")
+        QTimer.singleShot(15000, lambda t=token: self._switch_timeout(t))
+
+    def _switch_timeout(self, token):
+        if token != self._switch_token or not self.is_switching:
+            return
+        print("⚠️ 角色预载超时，回退到整页加载")
+        self.is_switching = False
+        self.load_character(self.current_char)
+
+    def _preload_failed(self):
+        if not self.is_switching:
+            return
+        print("⚠️ 角色预载失败，回退到整页加载")
+        self.is_switching = False
+        self.load_character(self.current_char)
+
+    def _activate_preloaded(self, token=None):
+        # 以切换令牌判定会话仍有效：is_switching 可能被旧的标题回执提前清掉
+        if token is not None and token != self._switch_token:
+            return
+        if not self.is_switching:
+            return
+        self.play_js("window.activatePreloaded()")
+
+    def _maybe_play_born(self):
+        """本体就绪且不处于尤提姆阶段时，播放 born 动画与语音。"""
+        if self._born_done or not self._animations_ready or self._in_udimo_mode:
+            return
+        self._born_done = True
+        self.play_js("window.playAction('born')")
+        self.play_action_voice("born")
+
+    def _udimo_interact(self):
+        """尤提姆阶段收到任意互动：jump 后变回本体。"""
+        if not self._in_udimo_mode:
+            return False
+        self.play_js("window.udimoInteract()")
+        return True
+
+    def fetch_animations(self):
+        token = self._switch_token
+        self.web_view.page().runJavaScript("JSON.stringify(window.availableAnimations || [])",
+                                           lambda result, t=token: self.on_animations_fetched(result, t))
+
+    def on_animations_fetched(self, result, token=None):
+        if token is not None and token != self._switch_token:
+            # 抓取途中又发生了新的切换：这份结果已过期，交给新会话自己同步
+            return
         if result:
             try:
                 anims = json.loads(result)
@@ -1148,24 +1331,22 @@ class DesktopPet(QMainWindow):
                     self.available_animations = anims
                     self.analyze_states()
                     self.build_skills_data()
+                    self._animations_ready = True
                     self.is_switching = False
                     states = "、".join(self.character_states) or "无"
                     print(f"✅ 成功同步动作列表！共 {len(anims)} 个动作；可切换形态：{states}")
-
-                    # 🎯 核心修改：同时播放 born 动画和语音
-                    self.play_js("window.playAction('born')")
-                    self.play_action_voice("born")
+                    # 尤提姆阶段先保持静默，变身完成后再补 born
+                    self._maybe_play_born()
                     return
             except Exception:
                 pass
 
-        # 兜底逻辑同样修改
         self.available_animations = ["born", "idle", "hit", "giddy", "posture", "sleep", "skill1", "die"]
         self.build_skills_data()
+        self._animations_ready = True
         self.is_switching = False
         print("⚠️ 网页未返回有效动作，使用兜底动作列表")
-        self.play_js("window.playAction('born')")
-        self.play_action_voice("born")
+        self._maybe_play_born()
 
     def build_skills_data(self):
         self.skills_data = []
@@ -1261,10 +1442,12 @@ class DesktopPet(QMainWindow):
         return action
 
     def play_action(self, action):
+        if self._in_udimo_mode:
+            return
         self.play_js(f"window.playAction({json.dumps(self._resolve_anim(action))})")
 
     def enter_state(self, state, duration=60, play_idle=True):
-        if state not in self.character_states:
+        if self._in_udimo_mode or state not in self.character_states:
             return False
         self.stop_walk("state")
         self.current_state = state
@@ -1282,7 +1465,7 @@ class DesktopPet(QMainWindow):
         return True
 
     def leave_state(self):
-        if not self.current_state:
+        if self._in_udimo_mode or not self.current_state:
             return
         self.current_state = ""
         self.state_exit_at = 0
@@ -1356,7 +1539,8 @@ class DesktopPet(QMainWindow):
         return ""
 
     def trigger_idle_chat(self):
-        if self.is_sleeping or self.is_dragging or self.is_switching: return
+        if self._in_udimo_mode or self.is_sleeping or self.is_dragging or self.is_switching:
+            return
         if self.action_cooldown > 0:  # 👈 核心：冷却中直接跳过，不许动！
             return
         chats = self.char_config.get("idle_chats", {})
@@ -1382,6 +1566,10 @@ class DesktopPet(QMainWindow):
             self.play_js("window.playAction('posture')")
 
     def show_skill_board(self):
+        if self._in_udimo_mode:
+            self._udimo_interact()
+            self.long_press_triggered = True
+            return
         if self.is_sleeping or self.is_switching: return
         self.stop_walk("skill_board")
         self.wake_up()
@@ -1392,6 +1580,8 @@ class DesktopPet(QMainWindow):
         self.skill_board.update_and_show(self._skill_payload())
 
     def execute_skill_from_board(self, skill_id):
+        if self._in_udimo_mode:
+            return
         print(f"【UI】释放技能: {skill_id}")
 
         # 🎯 大招需要攒满 5 点激情
@@ -1480,15 +1670,21 @@ class DesktopPet(QMainWindow):
         if priority is None:
             priority = VOICE_PRIORITY.get(action_name)
         sounds_map = self.char_config.get("action_sounds", {})
-        if action_name in sounds_map:
-            pool = sounds_map[action_name]
-            if pool:
-                self.play_sound(os.path.splitext(random.choice(pool))[0],
-                                force=force, priority=priority)
-        else:
-            self.play_sound(action_name, force=force, priority=priority)
+        name = action_name
+        pool = sounds_map.get(action_name)
+        if pool:
+            name = os.path.splitext(random.choice(pool))[0]
+        elif self._sound_for(name) is None:
+            # 旧版配置可能缺该类别键，但音频文件已按 <类别>_<序号>.ogg 落盘
+            prefix = action_name + "_"
+            candidates = sorted(n for n in self.sound_cache if n.startswith(prefix))
+            if candidates:
+                name = candidates[0]
+        self.play_sound(name, force=force, priority=priority)
 
     def play_sequence(self, seq_list):
+        if self._in_udimo_mode:
+            return
         self.action_cooldown = max(3, len(seq_list) * 1.5)
         self.play_js(f"window.playComboList({json.dumps(seq_list)})")
 
@@ -1498,11 +1694,10 @@ class DesktopPet(QMainWindow):
         self.is_switching = True
         self.wake_up()
         pygame.mixer.stop()
-        if "giddy" in self.available_animations:
+        # 旧页面不整页重载：旧角色先道别，新模型在后台预载后淡入
+        if not self._in_udimo_mode and "giddy" in self.available_animations:
             self.play_js("window.playAction('giddy')")
-            QTimer.singleShot(2000, lambda: self.load_character(new_char))
-        else:
-            self.load_character(new_char)
+        self.load_character(new_char, reload_page=False)
 
     def _sound_for(self, sound_name):
         """按当前语音语言取音频，缺了回退另一种语言。"""
@@ -1550,6 +1745,8 @@ class DesktopPet(QMainWindow):
         force 只表示“可以打断同级”，不再越过优先级：
         低优先级永远不会盖掉高优先级，同级可以互相覆盖。
         """
+        if self._in_udimo_mode:
+            return False
         current_time = time.time()
         priority = self._voice_priority_for(sound_name, priority)
 
@@ -1557,8 +1754,9 @@ class DesktopPet(QMainWindow):
         if priority < active_priority:
             print(f"🔇 跳过低优先级语音 {sound_name}（当前 {active_priority} > {priority}）")
             return False
-        # 同一条语音在极短时间内重复触发（快速划过技能卡）不重复播放
-        if (priority == active_priority and sound_name == self._last_voice_name
+        # 同一条语音在极短时间内重复触发（快速划过技能卡）不重复播放；
+        # force=True 时允许同级立刻重播（例如连续点同一张卡）。
+        if (not force and priority == active_priority and sound_name == self._last_voice_name
                 and current_time - self._last_voice_at < 0.25):
             return False
 
@@ -1601,6 +1799,8 @@ class DesktopPet(QMainWindow):
         return left, right, area
 
     def _can_walk(self, manual=False):
+        if self._in_udimo_mode:
+            return False
         if self.is_walking:
             return False
         if not manual and self.walk_activity == "off":
@@ -1732,6 +1932,8 @@ class DesktopPet(QMainWindow):
         return self.start_walk()
 
     def update_idle_state(self):
+        if self._in_udimo_mode:
+            return
         if self.current_state and time.time() >= self.state_exit_at:
             self.leave_state()
         if self.is_walking:
@@ -1745,6 +1947,8 @@ class DesktopPet(QMainWindow):
             if self.idle_seconds >= SLEEP_THRESHOLD: self.sleep()
 
     def sleep(self):
+        if self._in_udimo_mode:
+            return
         self.stop_walk("sleep")
         self.is_sleeping = True
         self.play_action('sleep')
@@ -1754,10 +1958,14 @@ class DesktopPet(QMainWindow):
         if self.is_sleeping:
             self.is_sleeping = False
             pygame.mixer.stop()
+            self.audio_end_time = 0
+            self.audio_priority = 0
         self.idle_seconds = 0
 
     def random_action(self):
-        if self.is_sleeping or self.is_dragging or self.is_switching or self.is_walking: return
+        if (self._in_udimo_mode or self.is_sleeping or self.is_dragging
+                or self.is_switching or self.is_walking):
+            return
         if self.action_cooldown > 0:  # 👈 核心：冷却中直接跳过，不许动！
             return
         # 散步优先：到点了就出门溜达一圈，不再叠加 idle 动作
@@ -1867,7 +2075,10 @@ class DesktopPet(QMainWindow):
                     print(f"💥 彻底落地！本次最大下落速度: {self.max_fall_speed:.2f}")
 
                     # 🎯 核心修复：根据最大下落速度决定落地姿势
-                    if self.max_fall_speed > 42 and self.falltimes > 1:
+                    # 尤提姆阶段保持安静，落地不触发任何动作/语音
+                    if self._in_udimo_mode:
+                        pass
+                    elif self.max_fall_speed > 42 and self.falltimes > 1:
                         # 极高高度：重重摔下（受击）
                         action = "hit"
                         self.play_js(f"window.playAction('{action}')")
@@ -1901,9 +2112,12 @@ class DesktopPet(QMainWindow):
         if event.button() == Qt.LeftButton:
             self.long_press_timer.stop()
             self.wake_up()
+            was_udimo = self._press_was_udimo
+            self._press_was_udimo = False
 
-            if not self.is_dragging and not self.long_press_triggered:
-                # 普通点击
+            if (not self.is_dragging and not self.long_press_triggered
+                    and not self._in_udimo_mode and not was_udimo):
+                # 普通点击（唤醒尤提姆的那次点击不追加动作）
                 action = random.choice(["posture", "giddy"])
                 self.action_cooldown = 2.5
                 self.play_action_voice(action, force=True)  # 👈 强制打断
@@ -1941,6 +2155,8 @@ class DesktopPet(QMainWindow):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
+            self._udimo_interact()
+            self._press_was_udimo = self._in_udimo_mode
             self.stop_walk("click")
             self.wake_up()
             # 🎯 新增：如果正在下落，按住了就暂停掉落
@@ -1959,6 +2175,11 @@ class DesktopPet(QMainWindow):
             self.stop_walk("chat")
             self.long_press_timer.stop()
             self.is_dragging = False
+            if self._in_udimo_mode:
+                # 双击同样只触发变身，聊天等变完身再说
+                self._udimo_interact()
+                event.accept()
+                return
 
             # 弹出我们自定义的、定位在头顶的输入框
             dialog = ChatDialog(self)
@@ -1985,6 +2206,7 @@ class DesktopPet(QMainWindow):
         print("【UI】触发右键菜单")
         self.stop_walk("menu")
         self.wake_up()
+        self._udimo_interact()
         menu = QMenu(self)
         menu.setStyleSheet(
             "QMenu { background-color: #333; color: white; border: 1px solid #555; } QMenu::item:selected { background-color: #555; } QMenu::separator { height: 1px; background: #555; margin: 5px 0; }")

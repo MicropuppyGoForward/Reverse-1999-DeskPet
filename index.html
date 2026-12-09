@@ -42,6 +42,17 @@
             width: 100vw; height: var(--stage-h, 100vh);
             transform-origin: bottom center; 
         }
+        /* 每个槽位一个 SpinePlayer：尤提姆/本体、旧角色/新角色各占一层 */
+        .spine-layer {
+            position: absolute; left: 0; bottom: 0;
+            width: 100%; height: 100%;
+            transform-origin: bottom center;
+            opacity: 1;
+            visibility: hidden;
+            pointer-events: none;
+            transition: opacity 0.28s ease;
+        }
+        .spine-layer.active, .spine-layer.fading-in { visibility: visible; }
         /* 走动时的脚下影子与扬尘 */
         #gait-shadow {
             position: absolute; left: 50%; bottom: 1px;
@@ -90,7 +101,10 @@
 
     <div id="gait-shadow"></div>
     <div id="gait-dust"></div>
-    <div id="player-container"></div>
+    <div id="player-container">
+        <div id="layer-a" class="spine-layer"></div>
+        <div id="layer-b" class="spine-layer"></div>
+    </div>
     <div id="subtitle-box"></div>
     <script>
         // 防崩溃护盾：重写底层边界计算，防止 skill2 的 NaN 破坏画面
@@ -119,88 +133,511 @@
         let walkLean = 0;
         let gait = { active: false, raf: 0 };
 
+        // ================= 双槽舞台 =================
+        // 同一时间最多两个 SpinePlayer：当前角色一个，下一个角色预载一个。
+        // 尤提姆登场 = 可见槽放尤提姆，另一槽悄悄预载本体；互动后 jump 变回本体。
+        const stageLayers = {
+            a: document.getElementById("layer-a"),
+            b: document.getElementById("layer-b"),
+        };
+        const stagePlayers = { a: null, b: null };
+        const stageSlots = { a: null, b: null };
+        let activeLayer = "a";
+        let stageMode = "chibi";        // chibi | udimo
+        let udimoPhase = "idle";        // idle | waiting | jumping
+        let udimoFailed = false;
+        let switchState = null;
+        // 本体模型来源：尤提姆槽位丢失本体时用于补载（启动参数或切换 payload）
+        let chibiSource = null;
+        // 尤提姆 jump 完成事件的看门狗：完成事件丢失时强制变身，避免锁死在尤提姆
+        let udimoJumpWatchdog = 0;
+
+        function otherLayer(key) { return key === "a" ? "b" : "a"; }
+
+        function slotScale(key) {
+            const slot = stageSlots[key];
+            return slot && typeof slot.scale === "number" && slot.scale > 0 ? slot.scale : 1;
+        }
+
+        function applyLayerScale(key) {
+            const layer = stageLayers[key];
+            if (!layer) return;
+            const s = slotScale(key);
+            layer.style.transform = Math.abs(s - 1) > 0.001 ? `scale(${s})` : "";
+        }
+
+        function skeletonPose(inst) {
+            if (!inst || !inst.skeleton) return;
+            inst.skeleton.scaleX = 2.0;
+            inst.skeleton.scaleY = 2.0;
+            inst.skeleton.x = 0;
+            inst.skeleton.y = -550;
+        }
+
+        function animationsOf(inst) {
+            try {
+                if (inst.skeleton && inst.skeleton.data) {
+                    return inst.skeleton.data.animations.map(a => a.name);
+                }
+            } catch (e) {}
+            return [];
+        }
+
+        function disposePlayer(key) {
+            const layer = stageLayers[key];
+            const inst = stagePlayers[key];
+            stagePlayers[key] = null;
+            stageSlots[key] = null;
+            if (inst) {
+                try { inst.dispose(); } catch (e) { console.warn("dispose player failed", e); }
+            }
+            if (layer) {
+                layer.innerHTML = "";
+                layer.classList.remove("active", "fading-in");
+                layer.style.opacity = "";
+                layer.style.transform = "";
+            }
+        }
+
+        function attachLifecycle(key, inst) {
+            inst.animationState.addListener({
+                complete: function (trackEntry) {
+                    const name = trackEntry.animation ? trackEntry.animation.name : "";
+                    if (stagePlayers[activeLayer] !== inst) return;
+                    const slot = stageSlots[key];
+                    const kind = slot ? slot.kind : "chibi";
+                    if (kind === "udimo") {
+                        if (name === "born") {
+                            safeSetAnimation(inst, "idle", true);
+                        } else if (name === "jump") {
+                            finishUdimoTransform();
+                        }
+                        return;
+                    }
+                    if (actionQueue.length > 0) {
+                        playNextInQueue();
+                    } else if (name !== idleAnimation && name !== "sleep") {
+                        isPlaying = false;
+                        safeSetAnimation(inst, idleAnimation, true);
+                    } else if (name === "sleep") {
+                        safeSetAnimation(inst, "sleep", true);
+                    }
+                }
+            });
+        }
+
+        function createPlayer(key, opts, onReady) {
+            disposePlayer(key);
+            const layer = stageLayers[key];
+            const myToken = {};
+            const slot = {
+                kind: opts.kind,
+                ready: false,
+                animations: [],
+                scale: typeof opts.scale === "number" && opts.scale > 0 ? opts.scale : 1,
+                preload: !!opts.preload,
+                token: myToken,
+            };
+            stageSlots[key] = slot;
+            applyLayerScale(key);
+            new spine.SpinePlayer(layer, {
+                binaryUrl: opts.skel,
+                atlasUrl: opts.atlas,
+                alpha: true,
+                premultipliedAlpha: false,
+                showControls: false,
+                debug: false,
+
+                // 🎯 坚守底线：绝不开启 autoCenter，防止底层崩溃
+                autoCenter: false,
+                fitToCanvas: false,
+
+                // 提供一个足够大的安全视口，不裁剪任何模型
+                viewport: {
+                    x: -500, y: -500, width: 1000, height: 1000,
+                    padLeft: 0, padRight: 0, padTop: 0, padBottom: 0
+                },
+
+                error: function (_inst, message) {
+                    if (!stageSlots[key] || stageSlots[key].token !== myToken) return;
+                    console.error("❌ 模型加载失败:", message);
+                    stageSlots[key].failed = true;
+                    if (opts.onError) opts.onError();
+                },
+
+                success: function (inst) {
+                    if (!stageSlots[key] || stageSlots[key].token !== myToken) {
+                        // 该槽位已被新的加载请求接管，释放迟到的旧实例
+                        try { inst.dispose(); } catch (e) {}
+                        return;
+                    }
+                    stagePlayers[key] = inst;
+                    const slotNow = stageSlots[key];
+                    slotNow.ready = true;
+                    slotNow.animations = animationsOf(inst);
+                    skeletonPose(inst);
+                    attachLifecycle(key, inst);
+                    if (opts.kind === "chibi") {
+                        window.availableAnimations = slotNow.animations;
+                    }
+                    try {
+                        console.log("✅ 模型加载成功", opts.kind, "动作列表:", slotNow.animations);
+                    } catch (e) {}
+
+                    if (opts.preload) {
+                        inst.pause();
+                        inst.setAnimation("idle", true);
+                        inst.stopRendering();
+                    } else {
+                        layer.classList.add("active");
+                        petPlayer = inst;
+                        window.petPlayer = inst;
+                        inst.play();
+                        if (opts.kind === "udimo") {
+                            if (slotNow.animations.indexOf("born") >= 0) {
+                                safeSetAnimation(inst, "born", false);
+                            } else {
+                                safeSetAnimation(inst, "idle", true);
+                            }
+                        } else {
+                            safeSetAnimation(inst, "idle", true);
+                        }
+                    }
+
+                    if (opts.switchPrimary) {
+                        document.title = "PRELOAD_READY";
+                    } else if (udimoFailed && opts.kind === "chibi" && stageMode === "chibi") {
+                        // 尤提姆不可用：预载好的本体直接接管舞台
+                        slotNow.preload = false;
+                        activeLayer = key;
+                        petPlayer = inst;
+                        window.petPlayer = inst;
+                        window.availableAnimations = slotNow.animations || [];
+                        layer.classList.add("active");
+                        applyLayerScale(key);
+                        skeletonPose(inst);
+                        inst.startRendering();
+                        inst.play();
+                        safeSetAnimation(inst, "idle", true);
+                        document.title = "READY";
+                    } else if (opts.kind === "udimo") {
+                        document.title = "UDIMO_READY";
+                    } else {
+                        document.title = "READY";
+                    }
+
+                    if (stageMode === "udimo") {
+                        maybeStartPendingJump();
+                    }
+                    if (onReady) onReady(inst);
+                },
+            });
+        }
+
+        function cancelUdimoJumpWatchdog() {
+            if (udimoJumpWatchdog) {
+                clearTimeout(udimoJumpWatchdog);
+                udimoJumpWatchdog = 0;
+            }
+        }
+
+        function chibiSlotBroken() {
+            const slot = stageSlots[otherLayer(activeLayer)];
+            return !slot || !!slot.failed;
+        }
+
+        // 本体槽位缺失/加载失败时按已知来源补载一次；若再失败则放弃尤提姆形态
+        function repairChibiSlot() {
+            if (!chibiSource) return false;
+            createPlayer(otherLayer(activeLayer), {
+                kind: "chibi",
+                skel: chibiSource.skel,
+                atlas: chibiSource.atlas,
+                scale: chibiSource.scale,
+                preload: true,
+                onError: function () { fallbackToChibi(); },
+            });
+            return true;
+        }
+
+        function startUdimoJump() {
+            if (stageMode !== "udimo" || udimoPhase === "jumping" || switchState) return;
+            const inst = stagePlayers[activeLayer];
+            if (!inst) return;
+            const slot = stageSlots[activeLayer];
+            const anims = (slot && slot.animations) || [];
+            udimoPhase = "jumping";
+            cancelUdimoJumpWatchdog();
+            if (anims.indexOf("jump") >= 0) {
+                const entry = safeSetAnimation(inst, "jump", false);
+                let waitMs = 5000;
+                try {
+                    const dur = entry && entry.animation ? entry.animation.duration : 0;
+                    if (dur > 0) waitMs = dur * 1000 + 1200;
+                } catch (e) {}
+                udimoJumpWatchdog = window.setTimeout(function () {
+                    udimoJumpWatchdog = 0;
+                    if (stageMode === "udimo" && udimoPhase === "jumping") {
+                        console.warn("⚠️ 尤提姆 jump 完成事件丢失，强制变身");
+                        finishUdimoTransform();
+                    }
+                }, Math.max(1500, waitMs));
+            } else {
+                finishUdimoTransform();
+            }
+        }
+
+        // 用户已互动但本体还没载好时，等两边都就绪再起跳
+        function maybeStartPendingJump() {
+            if (stageMode !== "udimo" || udimoPhase !== "waiting" || switchState) return;
+            const chibiSlot = stageSlots[otherLayer(activeLayer)];
+            if (chibiSlot && chibiSlot.ready) startUdimoJump();
+        }
+
+        function finishUdimoTransform() {
+            if (stageMode !== "udimo") return;
+            cancelUdimoJumpWatchdog();
+            if (switchState) { udimoPhase = "idle"; return; }
+            const udimoKey = activeLayer;
+            const chibiKey = otherLayer(udimoKey);
+            const inst = stagePlayers[chibiKey];
+            const slot = stageSlots[chibiKey];
+            if (!inst || !slot || !slot.ready) {
+                // 本体槽位缺失或加载失败：补载一次，成功后自动续上变身
+                if (chibiSlotBroken()) repairChibiSlot();
+                udimoPhase = "waiting";
+                return;
+            }
+            stageMode = "chibi";
+            udimoPhase = "idle";
+            activeLayer = chibiKey;
+            slot.preload = false;
+            petPlayer = inst;
+            window.petPlayer = inst;
+            window.availableAnimations = slot.animations || [];
+            stageLayers[chibiKey].classList.add("active");
+            applyLayerScale(chibiKey);
+            skeletonPose(inst);
+            inst.startRendering();
+            inst.play();
+            actionQueue = [];
+            isPlaying = true;
+            if ((slot.animations || []).includes("born")) {
+                safeSetAnimation(inst, "born", false);
+            } else {
+                safeSetAnimation(inst, idleAnimation, true);
+            }
+            disposePlayer(udimoKey);
+            document.title = "TRANSFORMED";
+        }
+
+        function fallbackToChibi() {
+            if (stageMode !== "udimo") return;
+            stageMode = "chibi";
+            udimoFailed = true;
+            udimoPhase = "idle";
+            cancelUdimoJumpWatchdog();
+            const udimoKey = activeLayer;
+            disposePlayer(udimoKey);
+            const chibiKey = otherLayer(udimoKey);
+            const inst = stagePlayers[chibiKey];
+            const slot = stageSlots[chibiKey];
+            if (inst && slot && slot.ready) {
+                slot.preload = false;
+                activeLayer = chibiKey;
+                petPlayer = inst;
+                window.petPlayer = inst;
+                window.availableAnimations = slot.animations || [];
+                stageLayers[chibiKey].classList.add("active");
+                applyLayerScale(chibiKey);
+                skeletonPose(inst);
+                inst.startRendering();
+                inst.play();
+                safeSetAnimation(inst, "idle", true);
+            }
+            document.title = "UDIMO_FAILED";
+        }
+
+        window.udimoInteract = function () {
+            if (stageMode !== "udimo" || switchState) return false;
+            if (udimoPhase === "jumping") {
+                let currentName = "";
+                try {
+                    const inst = stagePlayers[activeLayer];
+                    const current = inst && inst.animationState ? inst.animationState.getCurrent(0) : null;
+                    currentName = current && current.animation ? current.animation.name : "";
+                } catch (e) {}
+                if (currentName === "jump") return true;
+                // 跳跃被打断且完成事件没有送达：重新走一遍等待/起跳
+                console.warn("⚠️ 尤提姆跳跃被中断，重新触发");
+                udimoPhase = "idle";
+                cancelUdimoJumpWatchdog();
+            }
+            udimoPhase = "waiting";
+            if (chibiSlotBroken()) repairChibiSlot();
+            maybeStartPendingJump();
+            return true;
+        };
+
+        // 切换角色：在空闲槽预载新模型（尤提姆或本体），完成后Qt再调用 activatePreloaded
+        window.preloadCharacter = function (payload) {
+            if (!payload || !payload.skel || !payload.atlas) {
+                document.title = "PRELOAD_ERROR";
+                return;
+            }
+            // 取消尚未完成的尤提姆变身，旧角色保持待机直到淡出
+            if (stageMode === "udimo") {
+                udimoPhase = "idle";
+                cancelUdimoJumpWatchdog();
+                const oldUdimo = stagePlayers[activeLayer];
+                if (oldUdimo) safeSetAnimation(oldUdimo, "idle", true);
+            }
+            // 记住本体来源：尤提姆槽位的本体缺失时可用于补载
+            chibiSource = {
+                skel: payload.skel,
+                atlas: payload.atlas,
+                scale: payload.scale,
+            };
+            const standby = otherLayer(activeLayer);
+            const wantsUdimo = !!(payload.udimoSkel && payload.udimoAtlas);
+            switchState = {
+                standby: standby,
+                kind: wantsUdimo ? "udimo" : "chibi",
+                payload: payload,
+                activated: false,
+                primaryFailed: false,
+            };
+            const createPrimary = function () {
+                createPlayer(standby, {
+                    kind: switchState.kind,
+                    skel: switchState.kind === "udimo" ? payload.udimoSkel : payload.skel,
+                    atlas: switchState.kind === "udimo" ? payload.udimoAtlas : payload.atlas,
+                    scale: payload.scale,
+                    preload: true,
+                    switchPrimary: true,
+                    onError: function () {
+                        if (!switchState || switchState.activated) return;
+                        if (switchState.kind === "udimo" && !switchState.primaryFailed) {
+                            // 尤提姆加载失败：降级为只预载本体
+                            switchState.primaryFailed = true;
+                            switchState.kind = "chibi";
+                            document.title = "UDIMO_FAILED";
+                            createPrimary();
+                        } else {
+                            document.title = "PRELOAD_ERROR";
+                        }
+                    },
+                });
+            };
+            createPrimary();
+        };
+
+        window.activatePreloaded = function () {
+            if (!switchState || switchState.activated) return false;
+            const state = switchState;
+            const inKey = state.standby;
+            const outKey = otherLayer(inKey);
+            const inst = stagePlayers[inKey];
+            const slot = stageSlots[inKey];
+            if (!inst || !slot || !slot.ready) {
+                document.title = "PRELOAD_ERROR";
+                return false;
+            }
+            state.activated = true;
+            const inLayer = stageLayers[inKey];
+            const outLayer = stageLayers[outKey];
+            inLayer.classList.add("fading-in");
+            inLayer.style.opacity = "0";
+            void inLayer.offsetWidth;
+            inLayer.style.opacity = "1";
+            if (stagePlayers[outKey]) outLayer.style.opacity = "0";
+
+            activeLayer = inKey;
+            slot.preload = false;
+            petPlayer = inst;
+            window.petPlayer = inst;
+            inst.startRendering();
+            inst.play();
+            udimoPhase = "idle";
+            cancelUdimoJumpWatchdog();
+            if (state.kind === "udimo") {
+                stageMode = "udimo";
+                safeSetAnimation(inst, "born", false);
+                window.availableAnimations = [];
+            } else {
+                stageMode = "chibi";
+                window.availableAnimations = slot.animations || [];
+                safeSetAnimation(inst, "idle", true);
+            }
+
+            window.setTimeout(function () {
+                disposePlayer(outKey);
+                inLayer.classList.remove("fading-in");
+                inLayer.classList.add("active");
+                inLayer.style.opacity = "";
+                if (state.kind === "udimo") {
+                    document.title = "UDIMO_READY";
+                    createPlayer(otherLayer(activeLayer), {
+                        kind: "chibi",
+                        skel: state.payload.skel,
+                        atlas: state.payload.atlas,
+                        scale: state.payload.scale,
+                        preload: true,
+                    });
+                } else {
+                    document.title = "READY";
+                }
+                switchState = null;
+            }, 300);
+            return true;
+        };
+
         window.addEventListener("DOMContentLoaded", function() {
             const urlParams = new URLSearchParams(window.location.search);
             const skelPath = urlParams.get('skel');
             const atlasPath = urlParams.get('atlas');
+            const udimoSkel = urlParams.get('udimo_skel');
+            const udimoAtlas = urlParams.get('udimo_atlas');
             const scaleParam = parseFloat(urlParams.get('scale')) || 0.45;
             // 舞台高度固定为桌宠的完整高度：窗口只显示舞台底部，字幕出现时才向上展开
             const stageHeight = parseInt(urlParams.get('stage')) || 0;
 
             if (!skelPath || !atlasPath) return;
 
+            chibiSource = { skel: skelPath, atlas: atlasPath, scale: scaleParam };
             if (stageHeight > 0) {
                 document.documentElement.style.setProperty('--stage-h', stageHeight + 'px');
             }
 
-            const container = document.getElementById("player-container");
             baseScale = scaleParam;
             applyBodyTransform();
 
-            const player = new spine.SpinePlayer("player-container", {
-                binaryUrl: skelPath,
-                atlasUrl: atlasPath,
-                animation: "idle",
-                alpha: true,
-                premultipliedAlpha: false,
-                showControls: false,
-                debug: false,
-                
-                // 🎯 坚守底线：绝不开启 autoCenter，防止底层崩溃
-                autoCenter: false, 
-                fitToCanvas: false, 
-                
-                // 提供一个足够大的安全视口，不裁剪任何模型
-                viewport: {
-                    x: -500, y: -500, width: 1000, height: 1000, 
-                    padLeft: 0, padRight: 0, padTop: 0, padBottom: 0
-                },
-
-                success: function(inst) {
-                    petPlayer = inst;
-                    window.petPlayer = inst;
-                    
-                    // 👈 立刻设置坐标，不要延迟。因为现在是 idle，不影响后续。
-                    inst.skeleton.scaleX = 2.0; 
-                    inst.skeleton.scaleY = 2.0; 
-                    inst.skeleton.x = 0; 
-                    inst.skeleton.y = -550; 
-
-                    try {
-                        if (inst.animationState && inst.animationState.getCurrent(0) && inst.animationState.getCurrent(0).animation) {
-                            const skeleton = inst.animationState.getCurrent(0).animation.timeline.skeleton;
-                            window.availableAnimations = skeleton.data.animations.map(a => a.name);
-                        } else if (inst.skeleton && inst.skeleton.data) {
-                            window.availableAnimations = inst.skeleton.data.animations.map(a => a.name);
-                        }
-                        console.log("✅ 模型加载成功，动作列表:", window.availableAnimations);
-                        document.title = "READY"; 
-                    } catch(e) {
-                        console.error("❌ 提取动作列表失败", e);
-                    }
-
-                    inst.animationState.addListener({
-                        complete: function(trackEntry) {
-                            const animName = trackEntry.animation ? trackEntry.animation.name : "";
-                            if (actionQueue.length > 0) {
-                                playNextInQueue();
-                            } else if (animName !== idleAnimation && animName !== "sleep") {
-                                isPlaying = false;
-                                safeSetAnimation(inst, idleAnimation, true);
-                            } else if (animName === "sleep") {
-                                safeSetAnimation(inst, "sleep", true);
-                            }
-                        }
-                    });
-                }
-            });
+            if (udimoSkel && udimoAtlas) {
+                // 尤提姆先登场，本体在另一槽位悄悄预载；首次互动后变身
+                stageMode = "udimo";
+                udimoFailed = false;
+                createPlayer("a", {
+                    kind: "udimo", skel: udimoSkel, atlas: udimoAtlas, scale: scaleParam,
+                    onError: fallbackToChibi,
+                });
+                createPlayer("b", {
+                    kind: "chibi", skel: skelPath, atlas: atlasPath,
+                    scale: scaleParam, preload: true,
+                });
+            } else {
+                stageMode = "chibi";
+                createPlayer("a", {
+                    kind: "chibi", skel: skelPath, atlas: atlasPath, scale: scaleParam,
+                });
+            }
         });
 
         function safeSetAnimation(inst, animName, loop) {
             try {
-                inst.setAnimation(animName, loop);
+                return inst.setAnimation(animName, loop);
             } catch (e) {
                 console.warn(`⚠️ 播放 ${animName} 失败，跳过:`, e);
+                return null;
             }
         }
 
@@ -216,19 +653,20 @@
             idleAnimation = (name && name !== "") ? name : "idle";
         };
 
-        // 统一管理 #player-container 的 transform：舞台偏移 + 走动前倾 + 缩放
+        // 统一管理 #player-container 的 transform：舞台偏移 + 走动前倾
+        // 模型缩放放在各槽位 layer 上（新旧角色/尤提姆的 scale 可以不同），
+        // 容器不再缩放，避免切换时把即将淡出的旧角色一起改大小。
         function applyBodyTransform() {
             const container = document.getElementById('player-container');
             if (!container) return;
             const parts = [];
             if (stageOffsetY) parts.push(`translateY(${Math.round(stageOffsetY)}px)`);
             if (walkLean) parts.push(`rotate(${walkLean.toFixed(2)}deg)`);
-            if (baseScale && Math.abs(baseScale - 1) > 0.001) parts.push(`scale(${baseScale})`);
             container.style.transform = parts.join(' ') || 'none';
         }
         window.applyBodyTransform = applyBodyTransform;
 
-        // 形态变化时：舞台变高 + 反向缩放，保持角色视觉大小不变
+        // 形态变化时：舞台变高 + 同步所有槽位缩放，保持角色视觉大小不变
         window.setStageMetrics = function(stageH, scale, offsetY) {
             const root = document.documentElement;
             const clamped = Math.max(120, Math.round(stageH || 0));
@@ -238,13 +676,19 @@
                 baseScale = scale;
             }
             applyBodyTransform();
+            ["a", "b"].forEach(function (key) {
+                if (stageSlots[key]) stageSlots[key].scale = baseScale;
+                applyLayerScale(key);
+            });
             requestAnimationFrame(() => {
-                try {
-                    if (window.petPlayer && window.petPlayer.sceneRenderer &&
-                        window.petPlayer.sceneRenderer.resize) {
-                        window.petPlayer.sceneRenderer.resize(1);
-                    }
-                } catch (e) {}
+                ["a", "b"].forEach(function (key) {
+                    const inst = stagePlayers[key];
+                    try {
+                        if (inst && inst.sceneRenderer && inst.sceneRenderer.resize) {
+                            inst.sceneRenderer.resize(1);
+                        }
+                    } catch (e) {}
+                });
             });
         };
 
@@ -300,6 +744,7 @@
         window.startGait = function(opts) {
             try {
                 if (!petPlayer || !petPlayer.skeleton) return false;
+                if (stageMode === "udimo") return false;
                 window.stopGait(true);
                 const dir = (opts && opts.direction < 0) ? -1 : 1;
                 const cadence = Math.max(1.5, Math.min(4.0, (opts && opts.cadence) || 2.6));
@@ -417,7 +862,7 @@
         };
 
         window.playAction = function(actionName) {
-            if (!petPlayer) return;
+            if (!petPlayer || stageMode === "udimo") return;
             if (actionName === "idle") actionName = idleAnimation;
             if (!window.availableAnimations.includes(actionName)) {
                 actionName = idleAnimation;
@@ -448,7 +893,7 @@
         };
 
         window.playComboList = function(animList) {
-            if (!petPlayer || !animList || animList.length === 0) return;
+            if (!petPlayer || stageMode === "udimo" || !animList || animList.length === 0) return;
             let validAnims = animList.filter(name => window.availableAnimations.includes(name));
             if (validAnims.length > 0) {
                 actionQueue = validAnims;
