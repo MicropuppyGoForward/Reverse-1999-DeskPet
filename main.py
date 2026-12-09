@@ -1,0 +1,2109 @@
+import sys
+import os
+
+def get_base_dir():
+    """获取程序所在的绝对根目录（兼容打包和源码运行）"""
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(sys.executable)
+    else:
+        return os.path.dirname(os.path.abspath(__file__))
+
+BASE_DIR = get_base_dir()
+os.chdir(BASE_DIR) # 锁定工作目录
+
+# 🎯 修复 1：拦截无控制台模式下的 print 编码崩溃
+class SafeStream:
+    def __init__(self, original_stream):
+        self.original_stream = original_stream
+    def write(self, text):
+        if self.original_stream:
+            try:
+                # 强行把 emoji 转换成 GBK 能识别的字符，把 emoji 过滤掉
+                safe_text = text.encode('gbk', errors='ignore').decode('gbk')
+                self.original_stream.write(safe_text)
+            except Exception:
+                pass
+    def flush(self):
+        if self.original_stream:
+            try: self.original_stream.flush()
+            except Exception: pass
+
+sys.stdout = SafeStream(sys.stdout)
+sys.stderr = SafeStream(sys.stderr)
+
+# WebGL 兜底：新版 Chromium 默认禁止软件 WebGL，全新虚拟机（无 GPU 驱动）会渲染失败。
+# 这里允许 SwiftShader 软件渲染；如仍失败，可设环境变量 REVERSE1999_FORCE_SOFTWARE_GL=1 强制走软件 ANGLE。
+def _setup_webgl_flags():
+    try:
+        existing = os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "")
+    except Exception:
+        existing = ""
+    wanted = ["--enable-unsafe-swiftshader", "--ignore-gpu-blocklist"]
+    if os.environ.get("REVERSE1999_FORCE_SOFTWARE_GL") == "1":
+        wanted += ["--use-angle=swiftshader", "--disable-gpu-sandbox"]
+    parts = existing.split()
+    for flag in wanted:
+        if flag not in parts:
+            parts.append(flag)
+    os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(parts).strip()
+
+_setup_webgl_flags()
+
+import threading,requests
+import http.server
+import socketserver
+import re
+import random
+import json
+import shutil
+import time
+import pygame
+import app_paths
+import persona
+import i18n
+import secretbox
+from datetime import datetime
+from PySide6.QtCore import Qt, QUrl, QPoint, QTimer, Signal, QThread
+from PySide6.QtGui import QColor, QAction, QIcon, QRegion
+from PySide6.QtWebEngineCore import QWebEngineSettings
+from PySide6.QtWebEngineWidgets import QWebEngineView
+from PySide6.QtNetwork import QLocalSocket
+from PySide6.QtWidgets import (QApplication, QMainWindow, QMenu, QWidget, QVBoxLayout,
+                               QSystemTrayIcon, QStyle, QInputDialog, QDialog, QLineEdit, QPushButton)
+
+PORT = 8000
+SLEEP_THRESHOLD, LONG_PRESS_MS, IDLE_CHAT_INTERVAL, ACTION_INTERVAL, DEFAULT_CHAR = 120, 500, 45, 30, ""
+WINDOW_WIDTH, WINDOW_HEIGHT = 200, 320 # 👈 新增：默认大小兜底
+AI_API_KEY = ""
+
+# 自动走动积极性：{level: (最短间隔秒, 最长间隔秒, 每次触发概率)}
+WALK_PRESETS = {
+    "low": (90, 180, 0.35),
+    "normal": (35, 70, 0.55),
+    "high": (12, 28, 0.80),
+}
+WALK_LEVELS = ("off", "low", "normal", "high")
+
+# 语音优先级：数值越大越优先。低优先级永远不会盖掉高优先级；同级可以互相覆盖。
+VOICE_PRIORITY = {
+    # 闲聊垫底
+    "default": 10, "morning": 10, "night": 10, "bond": 10, "idle_chat": 10,
+    # 动作/状态类
+    "sleep": 15,
+    "born": 20,
+    "freeze": 20,
+    "victory": 25,
+    # 打开技能面板时的战前语音
+    "pre_battle": 30,
+    # 技能选择
+    "select_skill": 40, "select_unique": 40, "skill3": 40,
+    # 受击反馈：可盖过选择/战前，但不会盖掉正在释放的技能
+    "hit": 45,
+    # 技能释放最高
+    "skill1": 50, "skill2": 50, "unique": 50,
+}
+VOICE_PRIORITY_DEFAULT = 20
+
+# 配置迁移到独立数据目录，并把明文 Key 升级为 DPAPI 密文
+try:
+    DATA_DIR = app_paths.ensure_ready()
+except Exception as exc:
+    DATA_DIR = BASE_DIR
+    print(f"⚠️ 配置目录初始化失败，回退到程序目录: {exc}")
+
+# ================= AI 对话配置（ai_config.json 优先，setting.txt 第 3 行兜底） =================
+AI_PRESETS = {
+    "bigmodel": {"base_url": "https://open.bigmodel.cn/api/paas/v4", "model": "glm-4-flash"},
+    "zai": {"base_url": "https://api.z.ai/api/paas/v4", "model": "glm-4.5-flash"},
+}
+AI_DEFAULT_CONFIG = {
+    "preset": "bigmodel",
+    "base_url": AI_PRESETS["bigmodel"]["base_url"],
+    "model": AI_PRESETS["bigmodel"]["model"],
+    "api_key": "",
+    "temperature": 0.8,
+    "max_tokens": 160,
+    "history_turns": 8,
+    "stream": True,
+}
+AI_ERROR_TEXT = {
+    "auth": "钥匙好像不太对…脑内的信号接不上。",
+    "rate": "等一下，我这边有点忙不过来了。",
+    "timeout": "信号卡住了，再说一遍好吗？",
+    "network": "外面的雨太大了，听不清。",
+    "empty": "嗯…我好像走神了。",
+    "server": "远方的回音有点模糊，稍后再试。",
+    "unknown": "信号不好...听不清呢。",
+}
+
+
+def load_ai_config():
+    """读取 ai_config.json；缺字段时用默认值补齐，Key 自动解密。"""
+    cfg = dict(AI_DEFAULT_CONFIG)
+    path = app_paths.ai_config_path()
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                saved = json.load(f)
+            for key in cfg:
+                if key in saved and saved[key] not in (None, ""):
+                    cfg[key] = saved[key]
+        except Exception as e:
+            print(f"⚠️ 读取 ai_config.json 失败，使用默认 AI 配置: {e}")
+    if cfg.get("api_key"):
+        cfg["api_key"] = secretbox.decode(cfg["api_key"])
+    return cfg
+
+
+# 🎯 修复 2：如果 setting.txt 不存在，自动生成默认文件，防止闪退
+setting_path = app_paths.setting_path()
+try:
+    if os.path.exists(setting_path):
+        with open(setting_path, 'r', encoding='utf-8') as f:
+            lines = f.readlines()
+            if lines:
+                arg = lines[0].strip().split(',')
+                SLEEP_THRESHOLD = int(arg[0]) if len(arg) > 0 else 120
+                LONG_PRESS_MS = int(arg[1]) if len(arg) > 1 else 500
+                IDLE_CHAT_INTERVAL = int(arg[2]) if len(arg) > 2 else 45
+                ACTION_INTERVAL = int(arg[3]) if len(arg) > 3 else 30
+                DEFAULT_CHAR = arg[4].strip() if len(arg) > 4 else ""
+
+                # 👇 新增：读取窗口大小
+                if len(arg) > 5: WINDOW_WIDTH = int(arg[5])
+                if len(arg) > 6: WINDOW_HEIGHT = int(arg[6])
+                if len(lines) > 2:
+                    AI_API_KEY = secretbox.decode(lines[2].strip())
+    else:
+        print("未找到 setting.txt，自动生成默认配置。")
+        with open(setting_path, 'w', encoding='utf-8') as f:
+            f.write("120,500,45,30,voyager,200,320\nhttps://uttu.merui.net/profiles/regulus/\n")
+except Exception as e:
+    print(f"读取 setting.txt 失败，使用默认配置: {e}")
+
+# AI 配置放在 setting.txt 之后加载，这样旧用户第三行的 Key 依然有效
+AI_CONFIG = load_ai_config()
+if not AI_CONFIG.get("api_key"):
+    AI_CONFIG["api_key"] = AI_API_KEY
+
+
+WEB_ASSETS = ("index.html", "skill_ui.html", "spine-player.js")
+
+
+def _bundle_root():
+    """PyInstaller 单文件/单目录模式下的资源根目录。"""
+    if getattr(sys, "frozen", False):
+        return getattr(sys, "_MEIPASS", os.path.dirname(sys.executable))
+    return BASE_DIR
+
+
+def ensure_web_assets():
+    """确保网页资源在 exe 同级目录（HTTP 服务器以 BASE_DIR 为根）。
+
+    打包后 PyInstaller 会把 datas 放进 _internal，这里在首次启动时复制到
+    exe 同级目录；已经存在的文件不覆盖，方便用户自行修改。
+    """
+    src_root = _bundle_root()
+    if os.path.abspath(src_root) == os.path.abspath(BASE_DIR):
+        return
+    for name in WEB_ASSETS:
+        dst = os.path.join(BASE_DIR, name)
+        if os.path.exists(dst):
+            continue
+        src = os.path.join(src_root, name)
+        if os.path.exists(src):
+            try:
+                shutil.copy2(src, dst)
+            except Exception as e:
+                print(f"⚠️ 复制 {name} 失败: {e}")
+    src_icons = os.path.join(src_root, "icons")
+    dst_icons = os.path.join(BASE_DIR, "icons")
+    if os.path.isdir(src_icons) and not os.path.isdir(dst_icons):
+        try:
+            shutil.copytree(src_icons, dst_icons)
+        except Exception as e:
+            print(f"⚠️ 复制 icons 失败: {e}")
+
+
+class SafeHTTPRequestHandler(http.server.SimpleHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def end_headers(self):
+        self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0')
+        self.send_header('Pragma', 'no-cache')
+        self.send_header('Expires', '0')
+        super().end_headers()
+
+    def do_GET(self):
+        try:
+            super().do_GET()
+        except Exception:
+            self.send_error(500, "Internal Server Error")
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, socketserver.TCPServer):
+    """每个请求独立线程，避免某个卡住的连接阻塞整个桌宠页面加载。"""
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def start_server():
+    os.chdir(BASE_DIR) # 确保 HTTP 服务器在根目录启动
+    with ThreadingHTTPServer(("", PORT), SafeHTTPRequestHandler) as httpd:
+        httpd.serve_forever()
+
+
+# ================= 技能盘悬浮窗 =================
+class SkillBoardWindow(QWidget):
+    def __init__(self, parent):
+        super().__init__()
+        self.parent_pet = parent
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.resize(420, 220)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.web_view = QWebEngineView(self)
+        layout.addWidget(self.web_view)
+
+        self.web_view.page().setBackgroundColor(Qt.transparent)
+        self.web_view.page().settings().setAttribute(QWebEngineSettings.LocalContentCanAccessFileUrls, True)
+        self.web_view.titleChanged.connect(self.on_title_changed)
+        self.web_view.load(QUrl(f"http://localhost:{PORT}/skill_ui.html"))
+        self.web_view.loadFinished.connect(self.on_first_load_finished)
+        self.is_loaded = False
+
+    def on_first_load_finished(self, ok):
+        if not ok:
+            return
+        self.is_loaded = True
+        self.web_view.page().runJavaScript("""
+            document.body.style.backgroundColor = 'transparent';
+            document.body.style.padding = '0';
+            document.body.style.alignItems = 'center';
+            document.body.style.overflow = 'visible';
+        """)
+        pending = getattr(self, "_pending_payload", None)
+        if pending:
+            self._pending_payload = None
+            self._render_payload(pending)
+
+    def _max_width(self):
+        """技能盘最大宽度：不超过屏幕的 62%，最多 1000px。"""
+        screen = getattr(self.parent_pet, "screen", lambda: None)() or QApplication.primaryScreen()
+        available = screen.availableGeometry().width() if screen else 1280
+        return max(300, min(1000, int(available * 0.62)))
+
+    def _payload_with_width(self, skills_data):
+        data = dict(skills_data) if isinstance(skills_data, dict) else {"skills": skills_data or []}
+        data["max_width"] = self._max_width()
+        return data
+
+    def _skill_ratios(self, skills):
+        ratios = []
+        for skill in skills or []:
+            if skill.get("type") == "ultimate":
+                ratios.append(194 / 314)
+                continue
+            level = min(3, max(1, skill.get("level") or skill.get("star") or 1))
+            ratios.append({1: 168 / 236, 2: 180 / 260, 3: 176 / 260}[level])
+        return ratios
+
+    def _compute_board_size(self, skills):
+        """按卡牌数量/星级算出悬浮窗尺寸；放不下时自动缩小卡牌并换行。"""
+        max_width = self._max_width()
+        count = len(skills or [])
+        if count <= 0:
+            return 240, 150
+
+        gap, pad = 16, 24
+        ratios = self._skill_ratios(skills)
+        ratio_sum = max(sum(ratios), 0.1)
+        single = (max_width - pad - gap * (count - 1)) / ratio_sum
+        card_h = max(58.0, min(115.0, single))
+
+        if single < 58:
+            # 单行放不下：固定最大宽度，靠 CSS 换行
+            board_w = max(200, max_width - 18)
+            rows, used = 1, 0.0
+            for ratio in ratios:
+                card_w = ratio * card_h
+                if used and used + gap + card_w > board_w:
+                    rows += 1
+                    used = card_w
+                else:
+                    used += (gap if used else 0) + card_w
+            width = board_w + 16
+            height = rows * card_h + max(0, rows - 1) * 14 + 5 + 6 + 29 + 16
+        else:
+            content = sum(ratios) * card_h + gap * (count - 1) + 16
+            width = max(240, content)
+            height = card_h + 56
+
+        # 留 4px 余量，避免亚像素舍入导致网页里出现滚动条
+        return min(int(width + 4.999), max_width), int(height + 4.999)
+
+    def update_and_show(self, skills_data):
+        payload = self._payload_with_width(skills_data)
+        width, height = self._compute_board_size(payload.get("skills") or [])
+        self.resize(width, height)
+        self._place_window(width, height)
+        self._render_payload(payload)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+        self.show_time = time.time()
+
+    def refresh(self, skills_data):
+        payload = self._payload_with_width(skills_data)
+        width, height = self._compute_board_size(payload.get("skills") or [])
+        self.resize(width, height)
+        if self.isVisible():
+            self._place_window(width, height)
+        self._render_payload(payload)
+
+    def _render_payload(self, payload):
+        if not self.is_loaded:
+            self._pending_payload = payload
+            return
+        self.web_view.page().runJavaScript(f"window.renderSkills({json.dumps(payload)});")
+
+    def _place_window(self, width, height):
+        pet_geo = self.parent_pet.frameGeometry()
+        screen = getattr(self.parent_pet, "screen", lambda: None)() or QApplication.primaryScreen()
+        area = screen.availableGeometry() if screen else None
+        target_x = pet_geo.center().x() - width // 2
+        # 以“完整舞台”的顶边为准：桌宠收起时窗口只露底部，字幕会出现舞台上沿，
+        # 若按当前窗口顶边摆放，技能盘会压在字幕上。
+        pet_bottom = pet_geo.top() + pet_geo.height()
+        visible = getattr(self.parent_pet, "visible_height", lambda: pet_geo.height())()
+        stage_top = pet_bottom - visible
+        target_y = stage_top - height - 4
+        if area:
+            # 屏幕上方空间不够时，改放到桌宠侧面，避免压住字幕
+            if target_y < area.top() + 4:
+                side_x = pet_geo.right() + 10
+                if side_x + width > area.right() - 4:
+                    side_x = pet_geo.left() - width - 10
+                target_x = side_x
+            target_x = max(area.left() + 4, min(target_x, area.right() - width - 4))
+            target_y = max(area.top() + 4, min(target_y, area.bottom() - height - 4))
+        else:
+            target_y = max(10, target_y)
+        self.move(target_x, target_y)
+
+    def reposition(self):
+        """可见区域变化后重新贴到桌宠可见区上方。"""
+        if self.isVisible():
+            self._place_window(self.width(), self.height())
+
+    def flash_skill(self, skill_id, kind="cast"):
+        """让对应技能卡播放释放反馈动画（cast / cast3 / ult）。"""
+        if not self.is_loaded:
+            return
+        js = f"window.skillFeedback({json.dumps(skill_id)}, {json.dumps(kind)});"
+        self.web_view.page().runJavaScript(js)
+
+    def on_title_changed(self, title):
+        if title.startswith("SKILL_HOVER:"):
+            if hasattr(self, 'show_time') and (time.time() - self.show_time < 0.5): return
+            parts = title.split(":")
+            if len(parts) >= 2: self.parent_pet.play_select_voice(parts[1])
+        elif title.startswith("SKILL_CLOSE"):
+            self.hide()
+        elif title.startswith("SKILL_SELECTED:"):
+            parts = title.split(":")
+            if len(parts) >= 2:
+                self.parent_pet.execute_skill_from_board(parts[1])
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        pet = getattr(self, "parent_pet", None)
+        if pet is not None:
+            pet.set_skill_board_open(False)
+
+    def mousePressEvent(self, event):
+        event.accept()
+
+    def keyPressEvent(self, event):
+        if event.key() == Qt.Key_Escape: self.hide()
+
+
+class AIChatWorker(QThread):
+    """处理 AI 网络请求的后台线程，支持 SSE 流式输出与取消。"""
+    reply_received = Signal(str)   # 最终完整回复
+    chunk_received = Signal(str)   # 流式增量（当前已累积的文本）
+    failed = Signal(str)           # 失败原因：auth/rate/timeout/network/server/empty/unknown
+
+    def __init__(self, messages, cfg):
+        super().__init__()
+        self.messages = messages
+        self.cfg = dict(cfg or {})
+        self._cancelled = False
+
+    def cancel(self):
+        self._cancelled = True
+
+    @staticmethod
+    def _describe_http(status, body=""):
+        if status == 401:
+            return "auth"
+        if status == 429:
+            return "rate"
+        print(f"AI 接口返回 {status}: {(body or '')[:200]}")
+        return "server"
+
+    def _request_kwargs(self):
+        base_url = (self.cfg.get("base_url") or AI_DEFAULT_CONFIG["base_url"]).rstrip("/")
+        url = f"{base_url}/chat/completions"
+        headers = {
+            "Authorization": f"Bearer {self.cfg.get('api_key') or AI_API_KEY}",
+            "Content-Type": "application/json",
+        }
+        data = {
+            "model": self.cfg.get("model") or AI_DEFAULT_CONFIG["model"],
+            "messages": self.messages,
+            "temperature": float(self.cfg.get("temperature", 0.8)),
+            "max_tokens": int(self.cfg.get("max_tokens", 160)),
+        }
+        return url, headers, data
+
+    def _run_stream(self, url, headers, data):
+        data = dict(data, stream=True)
+        text = ""
+        with requests.post(url, headers=headers, json=data, stream=True, timeout=(5, 30)) as resp:
+            if resp.status_code != 200:
+                self.failed.emit(self._describe_http(resp.status_code, resp.text))
+                return None
+            for raw in resp.iter_lines(decode_unicode=True):
+                if self._cancelled:
+                    return None
+                if not raw:
+                    continue
+                line = raw.strip()
+                if not line.startswith("data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == "[DONE]":
+                    break
+                try:
+                    chunk = json.loads(payload)
+                except Exception:
+                    continue
+                choices = chunk.get("choices") or []
+                delta = (choices[0] or {}).get("delta") or {}
+                piece = delta.get("content") or ""
+                if piece:
+                    text += piece
+                    self.chunk_received.emit(text)
+        return text
+
+    def _run_once(self, url, headers, data):
+        resp = requests.post(url, headers=headers, json=data, timeout=(5, 30))
+        if resp.status_code != 200:
+            self.failed.emit(self._describe_http(resp.status_code, resp.text))
+            return None
+        return resp.json()["choices"][0]["message"]["content"]
+
+    def run(self):
+        url, headers, data = self._request_kwargs()
+        try:
+            if self.cfg.get("stream", True):
+                text = self._run_stream(url, headers, data)
+            else:
+                text = self._run_once(url, headers, data)
+            if self._cancelled or text is None:
+                return
+            text = (text or "").strip()
+            if text:
+                self.reply_received.emit(text)
+            else:
+                self.failed.emit("empty")
+        except requests.exceptions.Timeout:
+            self.failed.emit("timeout")
+        except requests.exceptions.ConnectionError:
+            self.failed.emit("network")
+        except Exception as e:
+            print(f"AI 请求失败: {e}")
+            self.failed.emit("unknown")
+
+
+class ChatDialog(QDialog):
+    """极简半透明专属输入框"""
+
+    def __init__(self, parent_pet):
+        super().__init__(parent_pet)
+        self.parent_pet = parent_pet
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.resize(260, 45)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        # 输入框背景样式
+        self.input_box = QLineEdit(self)
+        self.input_box.setPlaceholderText("输入想说的话，按回车发送...")
+        self.input_box.setStyleSheet("""
+            QLineEdit {
+                background-color: rgba(30, 30, 30, 0.9);
+                color: white;
+                border: 2px solid #2E8B57;
+                border-radius: 20px;
+                padding: 8px 15px;
+                font-size: 14px;
+            }
+        """)
+        self.input_box.returnPressed.connect(self.submit)
+        layout.addWidget(self.input_box)
+
+        # 自动定位到桌宠窗口上方
+        if parent_pet:
+            geo = parent_pet.frameGeometry()
+            visible_top = geo.top() + geo.height() - parent_pet.visible_height()
+            self.move(geo.center().x() - self.width() // 2, visible_top - self.height() - 10)
+
+    def submit(self):
+        text = self.input_box.text().strip()
+        if text:
+            self.parent_pet.ask_ai(text)
+            self.close()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self.input_box.setFocus()
+
+# ================= 桌宠主窗口 =================
+class DesktopPet(QMainWindow):
+    def __init__(self):
+        super().__init__()
+        pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=512)
+        self.sound_cache = {}
+        self.subtitle_cache = {}
+        self.current_char = ""
+        self.char_config = {}
+        self.available_animations = []
+        self.skills_data = []
+        self.is_switching = False
+        self.long_press_triggered = False
+        self.chat_history = {}
+        self.lore = None
+        self.ai_worker = None
+        self.current_ai_text = ""
+        self._ai_seq = 0
+        # 👇 角色形态（idle_special / channel_idle 等）与技能合卡状态
+        self.char_dir = ""
+        self.current_state = ""
+        self.character_states = {}
+        self.state_exit_at = 0
+        self.skill_levels = {}
+        self.ult_points = 0
+        if getattr(self, "stage_extra", 0):
+            self.set_stage_extra(0)
+        self.ULT_MAX = 5
+
+        # 👇 语言配置（语音/字幕/界面三层可独立切换）
+        self.app_config = i18n.load_app_config(DATA_DIR)
+        self.voice_lang = self.app_config.get("voice_lang") or "zh"
+        self.subtitle_lang = self.app_config.get("subtitle_lang") or "zh"
+        self.ui_lang = self.app_config.get("ui_lang") or "zh"
+        i18n.set_lang(self.ui_lang)
+        # 同一段语音的多语言版本：{name: {lang: Sound}}
+        self.sound_lang_cache = {}
+
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint | Qt.Tool)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        # 舞台高度固定：平时只显示舞台底部（角色），字幕出现时窗口向上展开
+        self.stage_height = max(120, int(WINDOW_HEIGHT))
+        self.base_stage_height = self.stage_height
+        self.stage_extra = 0
+        self.subtitle_buffer = max(32, int(self.stage_height * 0.28))
+        self.base_height = max(90, self.stage_height - self.subtitle_buffer)
+        self._subtitle_expanded = False
+        self._board_open = False
+        self._expand_offset = 0
+        # 窗口/网页恒定占满舞台，用遮罩控制露出范围，避免改尺寸触发重排闪屏
+        self.max_stage_extra = max(0, self.stage_height - self.base_height)
+        self.resize(WINDOW_WIDTH, self.stage_height)
+
+        self.web_view = QWebEngineView(self)
+        self.web_view.setGeometry(0, 0, WINDOW_WIDTH, self.stage_height)
+        self.web_view.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self.web_view.page().settings().setAttribute(QWebEngineSettings.LocalContentCanAccessFileUrls, True)
+        self.web_view.page().setBackgroundColor(QColor(Qt.transparent))
+        self._apply_window_mask()
+
+        # 👇 监听网页 READY 信号
+        self.web_view.titleChanged.connect(self.on_page_ready)
+
+        # 字幕消失后延迟收起窗口，避免淡出动画被裁掉
+        self.subtitle_collapse_timer = QTimer(self)
+        self.subtitle_collapse_timer.setSingleShot(True)
+        self.subtitle_collapse_timer.timeout.connect(lambda: self.set_stage_expanded(False))
+
+        # 无形态角色放大招时临时抬高舞台，结束后恢复
+        self.stage_restore_timer = QTimer(self)
+        self.stage_restore_timer.setSingleShot(True)
+        self.stage_restore_timer.timeout.connect(self._restore_stage_after_ult)
+
+        # 走动状态（自动频率由 app_config.walk_activity 控制：off/low/normal/high）
+        self.walk_activity = self.app_config.get("walk_activity") or "normal"
+        if self.walk_activity not in WALK_LEVELS:
+            self.walk_activity = "normal"
+        self.walk_speed = 55
+        self.is_walking = False
+        self.walk_dir = 1
+        self.walk_target_x = 0
+        self._walk_x_float = 0.0
+        self._walk_last = 0.0
+        self.walk_deadline = 0.0
+        self.next_walk_at = time.time() + random.uniform(25, 50)
+        self.walk_timer = QTimer(self)
+        self.walk_timer.setInterval(16)
+        self.walk_timer.timeout.connect(self._walk_tick)
+
+        # 每 5 秒检查一次是否该自动散步（比动作定时器更细，保证积极性对应的间隔准确）
+        self.walk_check_timer = QTimer(self)
+        self.walk_check_timer.setInterval(5000)
+        self.walk_check_timer.timeout.connect(self.maybe_walk)
+        self.walk_check_timer.start()
+
+        self.drag_position = QPoint()
+        self.is_dragging = False
+        self.press_pos = QPoint()
+        self.is_sleeping = False
+        self.idle_seconds = 0
+
+        self.long_press_timer = QTimer(self)
+        self.long_press_timer.setSingleShot(True)
+        self.long_press_timer.timeout.connect(self.show_skill_board)
+
+        self.tick_timer = QTimer(self)
+        self.tick_timer.timeout.connect(self.update_idle_state)
+        self.tick_timer.start(1000)
+
+        self.action_timer = QTimer(self)
+        self.action_timer.timeout.connect(self.random_action)
+        self.action_timer.start(ACTION_INTERVAL*1000)
+
+        self.chat_timer = QTimer(self)
+        self.chat_timer.timeout.connect(self.trigger_idle_chat)
+        self.chat_timer.start(IDLE_CHAT_INTERVAL * 1000)
+        self.action_cooldown = 0  # 👈 新增：动作冷却倒计时（秒）
+        # 👇 只创建一次悬浮窗
+        self.skill_board = SkillBoardWindow(self)
+
+        self.scan_and_load_first_char()
+        self.setup_tray()
+
+        # 🎯 重力物理系统
+        self.velocity_y = -20
+        self.velocity_x = 0  # 👈 新增：横向速度
+        self.gravity = 1.5
+        self.friction = 0.98  # 👈 新增：空气阻力，让横向速度慢慢停下
+        self.is_falling = True
+        self.falltimes = 0
+
+        # 👈 新增：用于计算鼠标拖拽速度的变量
+        self.last_mouse_x = 0
+        self.last_move_time = 0
+
+        self.gravity_timer = QTimer(self)
+        self.gravity_timer.timeout.connect(self.update_gravity)
+        self.gravity_timer.start(16)
+        self.max_fall_speed = 0  # 👈 新增：记录下落过程中的最大速度
+        self.audio_end_time = 0  # 👈 新增：记录当前音频播放结束的时间戳
+        self.audio_priority = 0  # 当前正在播放语音的优先级
+        self._last_voice_name = ""
+        self._last_voice_at = 0.0
+
+    def setup_tray(self):
+        """初始化系统托盘"""
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            print("⚠️ 当前系统不支持系统托盘")
+            return
+
+        self.tray_icon = QSystemTrayIcon(self)
+
+        # 1. 尝试加载当前角色的头像作为托盘图标
+        headicon_path = os.path.join("characters", self.current_char, "headicon.webp")
+        if os.path.exists(headicon_path):
+            self.tray_icon.setIcon(QIcon(headicon_path))
+        else:
+            # 如果没有头像，就用系统默认的电脑图标兜底
+            self.tray_icon.setIcon(self.style().standardIcon(QStyle.SP_ComputerIcon))
+
+        # 2. 设置提示文字
+        self.tray_icon.setToolTip(i18n.t("tray_tooltip", name=self.current_char))
+
+        # 3. 创建托盘右键菜单
+        self.tray_menu = QMenu()
+        self.tray_menu.setStyleSheet(
+            "QMenu { background-color: #333; color: white; border: 1px solid #555; } QMenu::item:selected { background-color: #555; }")
+        # 👇 新增：打开面板
+        action_panel = QAction(i18n.t("menu_open_panel"), self)
+        action_panel.triggered.connect(self.show_panel)
+        self.tray_menu.addAction(action_panel)
+        # 动作：显示/隐藏桌宠
+        self.action_toggle_show = QAction(i18n.t("menu_toggle_pet"), self)
+        self.action_toggle_show.triggered.connect(self.toggle_pet_visibility)
+        self.tray_menu.addAction(self.action_toggle_show)
+
+        self.tray_menu.addSeparator()
+
+        # 🎯 修改：彻底退出（需要连面板一起关掉）
+        self.action_quit = QAction(i18n.t("menu_quit_all"), self)
+        self.action_quit.triggered.connect(self.quit_app)
+        self.tray_menu.addAction(self.action_quit)
+
+        self.tray_icon.setContextMenu(self.tray_menu)
+        self.tray_icon.show()
+
+        # 双击托盘图标也能切换显示/隐藏
+        self.tray_icon.activated.connect(self.on_tray_activated)
+
+    def show_panel(self):
+        """通知 panel.py 把窗口显示出来"""
+        socket = QLocalSocket()
+        socket.connectToServer("Reverse1999PetPanel_IPC")
+        if socket.waitForConnected(1000):
+            socket.write(b"SHOW")
+            socket.flush()
+            socket.waitForBytesWritten(1000)
+            socket.disconnectFromServer()
+        else:
+            print("⚠️ 找不到控制面板进程")
+
+    def _character_key(self):
+        """多皮肤共享同一角色的对话历史。"""
+        return self.char_config.get("base") or self.current_char or "default"
+
+    def ask_ai(self, user_message):
+        user_message = (user_message or "").strip()
+        if not user_message:
+            return
+
+        cfg = AI_CONFIG
+        if not (cfg.get("api_key") or AI_API_KEY):
+            self.play_js("window.showSubtitle('还没填 API Key 呀，我帮你打开面板~', 3.5)")
+            self.show_panel()
+            return
+
+        # 连问时取消上一次请求，避免回复串台
+        if self.ai_worker and self.ai_worker.isRunning():
+            self.ai_worker.cancel()
+            self.ai_worker.wait(800)
+
+        # 每次提问前重读 lore：面板里刚补抓的故事不用重启就能生效
+        try:
+            fresh_lore = persona.load_lore(self.char_dir, self.char_config)
+            if fresh_lore is not None:
+                self.lore = fresh_lore
+        except Exception:
+            pass
+
+        self.play_js("window.playAction('posture')")
+        self.current_ai_text = "……"
+        self.play_js(f"window.showSubtitleStream({json.dumps('……')}, 0)")
+
+        history = self.chat_history.setdefault(self._character_key(), [])
+        system_prompt = persona.build_system_prompt(
+            self.lore, getattr(self, "subtitle_cache", None),
+            user_message=user_message, state=self.current_state,
+            lang=i18n.reply_lang(self.app_config),
+            char_dir=self.char_dir, char_config=self.char_config)
+        messages = persona.build_messages(system_prompt, history, user_message)
+
+        self.current_ai_text = ""
+        self._ai_seq += 1
+        seq = self._ai_seq
+        self.ai_worker = AIChatWorker(messages, cfg)
+        self.ai_worker.chunk_received.connect(lambda text, s=seq: self.on_ai_chunk(text, s))
+        self.ai_worker.reply_received.connect(
+            lambda reply, q=user_message, s=seq: self.on_ai_reply(reply, q, s))
+        self.ai_worker.failed.connect(lambda reason, s=seq: self.on_ai_error(reason, s))
+        self.ai_worker.start()
+
+    def on_ai_chunk(self, text, seq=0):
+        """流式输出：整段直接替换，避免打字机每秒重排。"""
+        if seq != self._ai_seq:
+            return
+        self.current_ai_text = text
+        self.play_js(f"window.showSubtitleStream({json.dumps(text)}, 0)")
+
+    @staticmethod
+    def _clean_ai_reply(text):
+        text = (text or "").strip()
+        text = text.strip('“”"\'')
+        text = re.sub(r"^(我|助理|AI|角色)[：:]\s*", "", text)
+        return text.strip()
+
+    def on_ai_reply(self, reply, user_message="", seq=0):
+        """接收 AI 线程发回来的完整回复，在主线程更新 UI 并记录上下文。"""
+        if seq != self._ai_seq:
+            return
+        reply = self._clean_ai_reply(reply)
+        if not reply:
+            self.play_js("window.hideSubtitle()")
+            return
+        duration = max(4.0, min(14.0, len(reply) * 0.25))
+        self.play_js(f"window.showSubtitleStream({json.dumps(reply)}, {duration})")
+        self.play_js("window.playAction('giddy')")
+
+        history = self.chat_history.setdefault(self._character_key(), [])
+        if user_message:
+            history.append({"role": "user", "content": user_message})
+        history.append({"role": "assistant", "content": reply})
+        limit = max(1, int(AI_CONFIG.get("history_turns", 8))) * 2
+        if len(history) > limit:
+            del history[:len(history) - limit]
+
+    def on_ai_error(self, reason, seq=0):
+        if seq != self._ai_seq:
+            return
+        text = AI_ERROR_TEXT.get(reason, AI_ERROR_TEXT["unknown"])
+        print(f"AI 对话失败: {reason}")
+        self.play_js(f"window.showSubtitle({json.dumps(text)}, 4.0)")
+
+    def stop_ai_speaking(self):
+        """打断当前的 AI 请求并收起字幕。"""
+        self._ai_seq += 1
+        if self.ai_worker and self.ai_worker.isRunning():
+            self.ai_worker.cancel()
+        self.play_js("window.hideSubtitle()")
+
+    def forget_ai_history(self):
+        """清空当前角色的对话上下文。"""
+        self.chat_history.pop(self._character_key(), None)
+        self.play_js("window.showSubtitle('刚才聊的…我先忘掉啦。', 3.0)")
+    def quit_app(self):
+        """通知面板退出，随后自己也退出"""
+        socket = QLocalSocket()
+        socket.connectToServer("Reverse1999PetPanel_IPC")
+        if socket.waitForConnected(1000):
+            socket.write(b"QUIT")
+            socket.flush()
+            socket.waitForBytesWritten(1000)
+            socket.disconnectFromServer()
+
+        QApplication.quit()
+
+    def toggle_pet_visibility(self):
+        """切换桌宠显示/隐藏"""
+        if self.isVisible():
+            self.hide()
+            self.action_toggle_show.setText("👁️ 显示桌宠")
+        else:
+            self.show()
+            self.raise_()  # 强制置顶
+            self.action_toggle_show.setText("👁️ 隐藏桌宠")
+
+    def on_tray_activated(self, reason):
+        """双击托盘图标时响应"""
+        if reason == QSystemTrayIcon.DoubleClick:
+            self.toggle_pet_visibility()
+
+    def on_page_ready(self, title):
+        if title == "READY":
+            self.fetch_animations()
+        elif title == "SUBTITLE:1":
+            self.subtitle_collapse_timer.stop()
+            self.set_stage_expanded(True)
+        elif title == "SUBTITLE:0":
+            self.subtitle_collapse_timer.start(380)
+
+    def visible_height(self):
+        """对外暴露当前可见舞台高度（技能盘定位用）。"""
+        return self._visible_height()
+
+    def _visible_height(self):
+        """当前应当露出的舞台高度（从舞台底部算起）。"""
+        # 技能盘打开期间固定按“有字幕”的高度显示：悬停触发的选择语音字幕
+        # 不会再让窗口忽高忽低、技能盘上下瞬移。
+        if self._board_open or self._subtitle_expanded:
+            return self.stage_height
+        return min(self.stage_height, self.base_height + self.stage_extra)
+
+    def _apply_window_mask(self):
+        """只改窗口遮罩，不改变窗口/网页尺寸，避免重排闪屏。"""
+        visible = self._visible_height()
+        top = max(0, self.stage_height - visible)
+        self.setMask(QRegion(0, top, WINDOW_WIDTH, visible))
+        # 可见区域变了，技能盘要跟着重新贴边，否则会盖住新出现的字幕
+        board = getattr(self, "skill_board", None)
+        if board is not None and board.isVisible():
+            board.reposition()
+
+    def set_skill_board_open(self, opened):
+        """技能盘开合时锁定/恢复可见高度。"""
+        if opened == self._board_open:
+            return
+        self._board_open = opened
+        self._apply_window_mask()
+
+    def set_stage_expanded(self, expanded):
+        """字幕出现时露出完整舞台；窗口几何保持不变。"""
+        if expanded == self._subtitle_expanded:
+            return
+        self._subtitle_expanded = expanded
+        self._apply_window_mask()
+
+    def set_stage_extra(self, extra):
+        """形态/大招时额外露出一段舞台头部空间，避免角色飞出可见区域。"""
+        extra = max(0, min(int(extra), self.max_stage_extra))
+        if extra == self.stage_extra:
+            return
+        self.stage_extra = extra
+        self._apply_window_mask()
+
+    def _raise_stage_for_ult(self):
+        """无形态角色放大招时短暂抬高舞台（结束或进入形态后恢复）。"""
+        if self.current_state or self.stage_extra:
+            return
+        self.set_stage_extra(int(self.base_stage_height * 0.12))
+        self.stage_restore_timer.start(8000)
+
+    def _restore_stage_after_ult(self):
+        if not self.current_state:
+            self.set_stage_extra(0)
+
+    def scan_and_load_first_char(self):
+        char_root = "characters"
+        if not os.path.exists(char_root): return
+
+        # 👇 核心修改：如果指定了默认角色，且文件夹存在，就优先加载
+        if DEFAULT_CHAR:
+            char_dir = os.path.join(char_root, DEFAULT_CHAR)
+            if os.path.exists(char_dir) and os.path.isdir(char_dir):
+                print(f"⭐ 加载偏好设置中的默认角色: {DEFAULT_CHAR}")
+                self.load_character(DEFAULT_CHAR)
+                return
+            else:
+                print(f"⚠️ 偏好设置中的角色 {DEFAULT_CHAR} 不存在，将加载第一个可用角色。")
+
+        # 否则，加载列表里的第一个角色
+        dirs = [d for d in os.listdir(char_root) if os.path.isdir(os.path.join(char_root, d))]
+        if dirs:
+            self.load_character(dirs[0])
+        else:
+            print("⚠️ 还没有安装任何角色，请先在控制面板里安装。")
+            QTimer.singleShot(800, self.show_panel)
+
+    def load_character(self, char_name):
+        self.stop_walk("load")
+        self.audio_end_time = 0
+        self.audio_priority = 0
+        self._last_voice_name = ""
+        self.current_char = char_name
+        char_dir = os.path.join("characters", char_name)
+        self.char_dir = char_dir
+        self.current_state = ""
+        self.character_states = {}
+        self.state_exit_at = 0
+        self.skill_levels = {}
+        self.ult_points = 0
+        self.stage_extra = 0
+        self._subtitle_expanded = False
+        if hasattr(self, "subtitle_collapse_timer"):
+            self.subtitle_collapse_timer.stop()
+        self._apply_window_mask()
+
+        config_path = os.path.join(char_dir, "config.json")
+        if os.path.exists(config_path):
+            try:
+                with open(config_path, 'r', encoding='utf-8') as f:
+                    self.char_config = json.load(f)
+            except Exception:
+                self.char_config = {}
+        else:
+            self.char_config = {}
+
+        # 走动偏好（全局积极性 + 可选角色级覆盖）
+        self.app_config = i18n.load_app_config(DATA_DIR)
+        activity = self.app_config.get("walk_activity") or "normal"
+        self.walk_activity = activity if activity in WALK_LEVELS else "normal"
+        self.walk_allowed = True
+        walk_cfg = self.char_config.get("walk")
+        if isinstance(walk_cfg, dict):
+            if walk_cfg.get("enabled") is False:
+                self.walk_allowed = False
+            speed = walk_cfg.get("speed")
+            if isinstance(speed, (int, float)) and 10 <= speed <= 120:
+                self.walk_speed = float(speed)
+        self.next_walk_at = time.time() + random.uniform(20, 45)
+
+        skel_file, atlas_file = "", ""
+        if os.path.exists(char_dir):
+            skels, atlases = [], []
+            for f in os.listdir(char_dir):
+                if f.endswith(".skel"):
+                    skels.append(f)
+                elif f.endswith(".atlas"):
+                    atlases.append(f)
+            # 优先选 skel/atlas 同名的配对，避免旧 id 的孤儿文件被随机选中
+            for name in skels:
+                base = os.path.splitext(name)[0]
+                if base + ".atlas" in atlases:
+                    skel_file, atlas_file = name, base + ".atlas"
+                    break
+            if not skel_file and skels:
+                skel_file = sorted(skels)[0]
+                atlas_file = (os.path.splitext(skel_file)[0] + ".atlas"
+                              if os.path.splitext(skel_file)[0] + ".atlas" in atlases
+                              else (sorted(atlases)[0] if atlases else ""))
+
+        if skel_file and atlas_file:
+            skel_url = f"characters/{char_name}/{skel_file}"
+            atlas_url = f"characters/{char_name}/{atlas_file}"
+            char_scale = self.char_config.get("scale", 0.45)
+            self.set_stage_expanded(False)
+            self.web_view.load(
+                QUrl(f"http://localhost:{PORT}/index.html?skel={skel_url}&atlas={atlas_url}"
+                     f"&scale={char_scale}&stage={self.stage_height}"))
+        else:
+            self.is_switching = False
+            return
+
+        self.sound_cache.clear()
+        self.sound_lang_cache = {}
+        self.app_config = i18n.load_app_config(DATA_DIR)
+        self.voice_lang = self.app_config.get("voice_lang") or "zh"
+        self.subtitle_lang = self.app_config.get("subtitle_lang") or "zh"
+        self.ui_lang = self.app_config.get("ui_lang") or "zh"
+        i18n.set_lang(self.ui_lang)
+        self.sound_dir = os.path.join(char_dir, "sounds")
+        legacy_sounds = {}
+        if os.path.exists(self.sound_dir):
+            for file in os.listdir(self.sound_dir):
+                if not file.endswith((".wav", ".ogg", ".mp3")):
+                    continue
+                path = os.path.join(self.sound_dir, file)
+                if not os.path.isfile(path):
+                    continue
+                name = os.path.splitext(file)[0]
+                try:
+                    sound = pygame.mixer.Sound(path)
+                    sound.set_volume(0.2)
+                    legacy_sounds[name] = sound
+                except Exception:
+                    pass
+        for lang in (self.voice_lang, "zh", "en"):
+            lang_dir = os.path.join(self.sound_dir, lang)
+            if not os.path.isdir(lang_dir):
+                continue
+            for file in os.listdir(lang_dir):
+                if not file.endswith((".wav", ".ogg", ".mp3")):
+                    continue
+                name = os.path.splitext(file)[0]
+                try:
+                    sound = pygame.mixer.Sound(os.path.join(lang_dir, file))
+                    sound.set_volume(0.2)
+                    self.sound_lang_cache.setdefault(name, {})[lang] = sound
+                except Exception:
+                    pass
+        for name, variants in self.sound_lang_cache.items():
+            self.sound_cache[name] = (variants.get(self.voice_lang)
+                                      or variants.get("zh")
+                                      or variants.get("en"))
+        # 旧目录结构兜底：只有根目录音频时照样能播
+        for name, sound in legacy_sounds.items():
+            self.sound_cache.setdefault(name, sound)
+        # 👇 新增：加载字幕
+        self.subtitle_cache = {}
+        subtitle_path = os.path.join(char_dir, "subtitles.json")
+        if os.path.exists(subtitle_path):
+            try:
+                with open(subtitle_path, 'r', encoding='utf-8') as f:
+                    self.subtitle_cache = json.load(f)
+            except Exception as e:
+                print(f"⚠️ 读取字幕文件失败: {e}")
+
+        # 👇 新增：加载角色故事/档案人设（没有 lore.json 时自动回退字幕）
+        self.lore = persona.load_lore(char_dir, self.char_config)
+        if self.lore:
+            stats = persona.lore_stats(self.lore)
+            print(f"📖 已加载角色人设：{self.lore.get('name_zh') or self.current_char}"
+                  f"（故事 {stats['parts']} 部分，生日信 {stats['letters']} 封，台词 {stats['lines']} 条）")
+
+        self.is_sleeping = False
+        self.idle_seconds = 0
+        # 👇 新增：如果托盘已经存在，动态更新它的图标和提示文字
+        if hasattr(self, 'tray_icon'):
+            headicon_path = os.path.join(char_dir, "headicon.webp")
+            if os.path.exists(headicon_path):
+                self.tray_icon.setIcon(QIcon(headicon_path))
+            self.tray_icon.setToolTip(i18n.t("tray_tooltip", name=char_name))
+
+    def fetch_animations(self):
+        self.web_view.page().runJavaScript("JSON.stringify(window.availableAnimations || [])",
+                                           self.on_animations_fetched)
+
+    def on_animations_fetched(self, result):
+        if result:
+            try:
+                anims = json.loads(result)
+                if anims:
+                    self.available_animations = anims
+                    self.analyze_states()
+                    self.build_skills_data()
+                    self.is_switching = False
+                    states = "、".join(self.character_states) or "无"
+                    print(f"✅ 成功同步动作列表！共 {len(anims)} 个动作；可切换形态：{states}")
+
+                    # 🎯 核心修改：同时播放 born 动画和语音
+                    self.play_js("window.playAction('born')")
+                    self.play_action_voice("born")
+                    return
+            except Exception:
+                pass
+
+        # 兜底逻辑同样修改
+        self.available_animations = ["born", "idle", "hit", "giddy", "posture", "sleep", "skill1", "die"]
+        self.build_skills_data()
+        self.is_switching = False
+        print("⚠️ 网页未返回有效动作，使用兜底动作列表")
+        self.play_js("window.playAction('born')")
+        self.play_action_voice("born")
+
+    def build_skills_data(self):
+        self.skills_data = []
+        self.skill_levels = {}
+        icon_dir = f"characters/{self.current_char}/icons/"
+
+        if "skills" in self.char_config and isinstance(self.char_config["skills"], list):
+            for s in self.char_config["skills"]:
+                item = dict(s)
+                if "icon" in item and not item["icon"].startswith("http"):
+                    item["icon"] = icon_dir + item["icon"].split("/")[-1]
+                self.skills_data.append(item)
+            for s in self.skills_data:
+                self.skill_levels[s["id"]] = 1
+            return
+
+        skill_groups = {}
+        unique_anims = []
+        for a in self.available_animations:
+            if a.startswith("skill"):
+                match = re.match(r'^(skill\d+)', a)
+                if match: skill_groups.setdefault(match.group(1), []).append(a)
+            elif a.startswith("unique"):
+                unique_anims.append(a)
+
+        for i, (sid, seq) in enumerate(skill_groups.items()):
+            self.skills_data.append({
+                "id": sid, "icon": f"{icon_dir}{sid}.webp", "type": "attack" if i % 2 == 0 else "debuff",
+                "star": (i % 3) + 1, "sequence": seq
+            })
+        if unique_anims:
+            self.skills_data.append({
+                "id": "unique", "icon": f"{icon_dir}unique.webp", "type": "ultimate", "star": 3,
+                "sequence": unique_anims
+            })
+        for s in self.skills_data:
+            self.skill_levels[s["id"]] = 1
+
+    ACTION_TOKENS = {"idle", "posture", "giddy", "hit", "born", "sleep", "die", "freeze", "victory", "dance"}
+    STATE_TOKENS = ("special", "channel", "trans")
+    STATE_LABELS = {"special": "特殊形态", "channel": "吟诵形态", "trans": "特殊形态"}
+
+    def parse_state_anim(self, name):
+        """把 idle_special / channel_idle / skill1_special 拆成 (动作, 形态)。前后缀都支持。"""
+        parts = [p for p in name.split("_") if p]
+        actions = [p for p in parts if p in self.ACTION_TOKENS or re.fullmatch(r"(skill|unique)\d*", p)]
+        if not actions:
+            return None
+        state = ""
+        for part in parts:
+            if part in actions:
+                continue
+            for known in self.STATE_TOKENS:
+                if part.startswith(known):
+                    state = known
+                    break
+            if state:
+                break
+        if not state:
+            return None
+        return "_".join(actions), state
+
+    def analyze_states(self):
+        found = {}
+        for anim in self.available_animations:
+            parsed = self.parse_state_anim(anim)
+            if not parsed:
+                continue
+            action, state = parsed
+            found.setdefault(state, {})[action] = anim
+        # rhiannon 这类角色同时有 idle_special 与 idle_trans：以 trans 为准
+        if "trans" in found and "special" in found:
+            found.pop("special", None)
+        self.character_states = {s: m for s, m in found.items() if "idle" in m}
+        self.current_state = ""
+        self.state_exit_at = 0
+
+    def _resolve_anim(self, action):
+        if self.current_state:
+            mapping = self.character_states.get(self.current_state) or {}
+            if action in mapping:
+                return mapping[action]
+            # 吟唱变体：_channel / _1 是吟唱形态的施法动画（不同角色命名不同）；
+            # 特殊/转化形态只认自己的 _special / _trans 后缀。
+            if action in ("skill1", "skill2"):
+                if self.current_state == "channel":
+                    candidates = (f"{action}_channel", f"{action}_1")
+                else:
+                    candidates = (f"{action}_{self.current_state}",)
+                for candidate in candidates:
+                    if candidate in self.available_animations:
+                        return candidate
+        return action
+
+    def play_action(self, action):
+        self.play_js(f"window.playAction({json.dumps(self._resolve_anim(action))})")
+
+    def enter_state(self, state, duration=60, play_idle=True):
+        if state not in self.character_states:
+            return False
+        self.stop_walk("state")
+        self.current_state = state
+        self.state_exit_at = time.time() + duration
+        idle_anim = self.character_states[state].get("idle", "idle")
+        self.play_js(f"window.setIdleAnimation({json.dumps(idle_anim)})")
+        label = i18n.t(f"state_{state}") if i18n.has(f"state_{state}") else state
+        prefix = "Form: " if self.ui_lang == "en" else "形态·"
+        self.play_js(f"window.showStatusBadge({json.dumps(prefix + label)})")
+        if play_idle:
+            self.play_action("idle")
+        ratio = 0.22 if state == "channel" else 0.18
+        self.set_stage_extra(int(self.base_stage_height * ratio))
+        print(f"🌟 进入形态：{label}（{idle_anim}）")
+        return True
+
+    def leave_state(self):
+        if not self.current_state:
+            return
+        self.current_state = ""
+        self.state_exit_at = 0
+        self.play_js("window.setIdleAnimation('idle')")
+        self.play_js("window.showStatusBadge('')")
+        self.set_stage_extra(0)
+        self.play_action("idle")
+
+    def cast_state_for(self, skill_id):
+        """判断释放某个技能后是否进入形态。
+
+        规则：
+        1. 技能描述里带“自我吟唱 / 吟诵 / channel” → 进入吟唱形态（没有则特殊形态）；
+        2. 大招（unique 系列）没有这类描述时，只要角色有形态，就自动进入
+           （优先 channel → special → trans）。
+        """
+        if not self.character_states:
+            return ""
+        text = ""
+        for skill in self.skills_data:
+            if skill.get("id") == skill_id:
+                text = f"{skill.get('detail') or ''} {skill.get('desc') or ''}"
+                break
+        lowered = text.lower()
+        channel_words = ("自我吟唱", "自我吟诵", "吟唱", "吟诵", "channel")
+        if any(word in lowered for word in channel_words):
+            for state in ("channel", "special", "trans"):
+                if state in self.character_states:
+                    return state
+        if skill_id.startswith("unique"):
+            for state in ("channel", "special", "trans"):
+                if state in self.character_states:
+                    return state
+        return ""
+
+    def _skill_payload(self):
+        skills = []
+        for s in self.skills_data:
+            item = dict(s)
+            item["level"] = self.skill_levels.get(s["id"], 1)
+            if self.ui_lang == "en":
+                item["name"] = s.get("name_en") or s.get("name") or ""
+                item["detail"] = s.get("detail_en") or s.get("detail") or ""
+                item["desc"] = s.get("desc_en") or s.get("desc") or ""
+            skills.append(item)
+        return {"skills": skills, "ult_points": self.ult_points,
+                "ult_max": self.ULT_MAX, "lang": self.ui_lang}
+
+    def _three_star_sound(self):
+        """选择三星技能时的专属语音（站点标题 “Select 3-star”）。
+
+        只在悬停/选择 3 星技能卡时播放；释放技能用该技能自己的 Cast 台词。
+        """
+        texts = set()
+        for line in (self.lore or {}).get("voice_lines") or []:
+            title = (line.get("title") or "").lower()
+            if "3-star" in title:
+                for key in ("zh", "en"):
+                    text = (line.get(key) or "").strip()
+                    if text:
+                        texts.add(text)
+        if not texts:
+            return ""
+        for name, value in self.subtitle_cache.items():
+            if isinstance(value, dict):
+                candidates = [(value.get("zh") or "").strip(), (value.get("en") or "").strip()]
+            else:
+                candidates = [(value or "").strip()]
+            if any(text and text in texts for text in candidates):
+                return os.path.splitext(name)[0]
+        return ""
+
+    def trigger_idle_chat(self):
+        if self.is_sleeping or self.is_dragging or self.is_switching: return
+        if self.action_cooldown > 0:  # 👈 核心：冷却中直接跳过，不许动！
+            return
+        chats = self.char_config.get("idle_chats", {})
+        if not chats: return
+        hour = datetime.now().hour
+        if 5 <= hour < 12:
+            if random.random() < 0.4:
+                time_key = "default"
+            else:
+                time_key = "morning"
+        elif 18 <= hour < 24:
+            if random.random() < 0.4:
+                time_key = "default"
+            else:
+                time_key = "night"
+        else:
+            time_key = "default"
+        pool = chats.get(time_key, [])
+        if not pool: pool = chats.get("default", [])
+        if pool and random.random() < 0.4:
+            voice = random.choice(pool)
+            self.play_sound(os.path.splitext(voice)[0], priority=10)  # 闲聊最低，不抢任何语音
+            self.play_js("window.playAction('posture')")
+
+    def show_skill_board(self):
+        if self.is_sleeping or self.is_switching: return
+        self.stop_walk("skill_board")
+        self.wake_up()
+        self.long_press_triggered = True
+        self.play_action_voice("pre_battle", force=True, priority=30) # 👈 强制打断
+        # 先锁到满高再算位置，避免技能盘按收起高度摆好后又被字幕顶上去
+        self.set_skill_board_open(True)
+        self.skill_board.update_and_show(self._skill_payload())
+
+    def execute_skill_from_board(self, skill_id):
+        print(f"【UI】释放技能: {skill_id}")
+
+        # 🎯 大招需要攒满 5 点激情
+        if skill_id == "unique":
+            if self.ult_points < self.ULT_MAX:
+                left = self.ULT_MAX - self.ult_points
+                tip = f"开大激情还不够……再攒 {left} 点吧。"
+                self.play_js(f"window.showSubtitle({json.dumps(tip)}, 2.5)")
+                self.play_action("posture")
+                if self.skill_board.isVisible():
+                    self.skill_board.refresh(self._skill_payload())
+                return
+
+            dynamic_uniques = sorted(
+                [a for a in self.available_animations if a.startswith("unique")],
+                key=lambda x: [int(c) if c.isdigit() else c for c in re.split(r'(\d+)', x)]
+            )
+            if not dynamic_uniques:
+                return
+            self.play_sequence(dynamic_uniques)
+            self.play_action_voice("unique", priority=50)
+            self.ult_points = 0
+            for sid in list(self.skill_levels):
+                self.skill_levels[sid] = 1
+            state = self.cast_state_for("unique")
+            if state:
+                self.enter_state(state, play_idle=False)
+            else:
+                self._raise_stage_for_ult()
+            if self.skill_board.isVisible():
+                self.skill_board.refresh(self._skill_payload())
+                self.skill_board.flash_skill("unique", "ult")
+            return
+
+        # 普通技能：合卡等级 +1，3 星时强化释放并回到 1 星
+        level = self.skill_levels.get(skill_id, 1)
+        enhanced = level >= 3
+
+        # 只播放“当前形态”对应的那一个施法动作：平时 skill1，吟唱时 skill1_channel（若有）。
+        # 之前把 skill1 / skill1_1 / skill1_channel 全部排队播放，会出现“一次点击做两次动作”和形态不对应。
+        cast_anim = self._resolve_anim(skill_id)
+        if cast_anim in self.available_animations:
+            self.play_sequence([cast_anim])
+        else:
+            seq = [skill_id]
+            for s in self.skills_data:
+                if s["id"] == skill_id:
+                    seq = s.get("sequence", [skill_id])
+                    break
+            self.play_sequence(seq)
+
+        if enhanced:
+            # 3 星释放只影响合卡与卡牌反馈；语音仍用该技能的 Cast 池随机一条
+            self.play_action_voice(skill_id, force=True, priority=50)
+            self.skill_levels[skill_id] = 1
+        else:
+            self.play_action_voice(skill_id, priority=50)
+            self.skill_levels[skill_id] = min(3, level + 1)
+        self.ult_points = min(self.ULT_MAX, self.ult_points + 1)
+
+        state = self.cast_state_for(skill_id)
+        if state and state != self.current_state:
+            # 放完技能再切形态，别把施法动作顶掉
+            self.enter_state(state, play_idle=False)
+        elif self.current_state:
+            self.state_exit_at = time.time() + 60
+
+        if self.skill_board.isVisible():
+            self.skill_board.refresh(self._skill_payload())
+            self.skill_board.flash_skill(skill_id, "cast3" if enhanced else "cast")
+
+    def play_select_voice(self, skill_id):
+        """悬停技能卡时的语音：3 星卡用专属的 Select 3-star 台词。"""
+        if skill_id == "unique":
+            self.play_action_voice("select_unique", priority=40)
+            return
+        if self.skill_levels.get(skill_id, 1) >= 3:
+            sound = self._three_star_sound()
+            if sound:
+                self.play_sound(sound, priority=40)
+                return
+        self.play_action_voice("select_skill", priority=40)
+
+    def play_action_voice(self, action_name, force=False, priority=None):
+        """播放动作对应的语音（priority 不传时按动作类别推断）"""
+        if priority is None:
+            priority = VOICE_PRIORITY.get(action_name)
+        sounds_map = self.char_config.get("action_sounds", {})
+        if action_name in sounds_map:
+            pool = sounds_map[action_name]
+            if pool:
+                self.play_sound(os.path.splitext(random.choice(pool))[0],
+                                force=force, priority=priority)
+        else:
+            self.play_sound(action_name, force=force, priority=priority)
+
+    def play_sequence(self, seq_list):
+        self.action_cooldown = max(3, len(seq_list) * 1.5)
+        self.play_js(f"window.playComboList({json.dumps(seq_list)})")
+
+    def switch_character(self, new_char):
+        if new_char == self.current_char or self.is_switching: return
+        self.stop_walk("switch")
+        self.is_switching = True
+        self.wake_up()
+        pygame.mixer.stop()
+        if "giddy" in self.available_animations:
+            self.play_js("window.playAction('giddy')")
+            QTimer.singleShot(2000, lambda: self.load_character(new_char))
+        else:
+            self.load_character(new_char)
+
+    def _sound_for(self, sound_name):
+        """按当前语音语言取音频，缺了回退另一种语言。"""
+        variants = self.sound_lang_cache.get(sound_name) or {}
+        for lang in (self.voice_lang, "zh", "en"):
+            if lang in variants:
+                return variants[lang]
+        return self.sound_cache.get(sound_name)
+
+    def _subtitle_text(self, sound_name):
+        """按字幕语言取文本；同时支持旧的字符串格式。"""
+        value = self.subtitle_cache.get(f"{sound_name}.ogg")
+        if value is None:
+            value = self.subtitle_cache.get(sound_name)
+        if isinstance(value, dict):
+            zh = (value.get("zh") or "").strip()
+            en = (value.get("en") or "").strip()
+            if self.subtitle_lang == "en":
+                return en or zh
+            if self.subtitle_lang == "both":
+                return "\n".join(text for text in (zh, en) if text)
+            return zh or en
+        return (value or "").strip()
+
+    _PRIORITY_CATEGORIES = ("select_skill", "select_unique", "pre_battle",
+                            "skill1", "skill2", "unique", "skill3",
+                            "default", "morning", "night", "bond",
+                            "sleep", "born", "hit", "victory", "freeze")
+
+    def _voice_priority_for(self, sound_name, priority=None):
+        """推断一条语音的优先级；文件名为 <类别>_<序号>。"""
+        if priority is not None:
+            return int(priority)
+        name = (sound_name or "").lower()
+        if name in VOICE_PRIORITY:
+            return VOICE_PRIORITY[name]
+        for category in self._PRIORITY_CATEGORIES:
+            if name == category or name.startswith(category + "_"):
+                return VOICE_PRIORITY.get(category, VOICE_PRIORITY_DEFAULT)
+        return VOICE_PRIORITY_DEFAULT
+
+    def play_sound(self, sound_name, force=False, priority=None):
+        """播放音频。
+
+        force 只表示“可以打断同级”，不再越过优先级：
+        低优先级永远不会盖掉高优先级，同级可以互相覆盖。
+        """
+        current_time = time.time()
+        priority = self._voice_priority_for(sound_name, priority)
+
+        active_priority = self.audio_priority if current_time < self.audio_end_time else 0
+        if priority < active_priority:
+            print(f"🔇 跳过低优先级语音 {sound_name}（当前 {active_priority} > {priority}）")
+            return False
+        # 同一条语音在极短时间内重复触发（快速划过技能卡）不重复播放
+        if (priority == active_priority and sound_name == self._last_voice_name
+                and current_time - self._last_voice_at < 0.25):
+            return False
+
+        sound = self._sound_for(sound_name)
+        if sound is None:
+            print(f"⚠️ 找不到音频: {sound_name}")
+            if priority >= active_priority:
+                self.play_js("window.hideSubtitle()")
+            return False
+
+        pygame.mixer.stop()
+        sound.play()
+
+        duration = sound.get_length()
+        self.audio_end_time = current_time + duration
+        self.audio_priority = priority
+        self._last_voice_name = sound_name
+        self._last_voice_at = current_time
+
+        # 查找并显示字幕（按字幕语言设置选择中文/英文/双语）
+        subtitle_text = self._subtitle_text(sound_name)
+        if subtitle_text:
+            safe_js_string = json.dumps(subtitle_text)
+            self.play_js(f"window.showSubtitle({safe_js_string}, {duration})")
+        return True
+
+    # ================= 桌面走动 =================
+    def _walk_preset(self):
+        return WALK_PRESETS.get(self.walk_activity, WALK_PRESETS["normal"])
+
+    def _walk_area(self):
+        """当前屏幕的可用区域（走动范围，留 8px 边距）。"""
+        screen = self.screen() or QApplication.primaryScreen()
+        area = screen.availableGeometry()
+        margin = 8
+        left = area.left() + margin
+        right = area.right() - self.width() - margin
+        if right <= left:
+            right = left
+        return left, right, area
+
+    def _can_walk(self, manual=False):
+        if self.is_walking:
+            return False
+        if not manual and self.walk_activity == "off":
+            return False
+        if not getattr(self, "walk_allowed", True):
+            return False
+        if not self.current_char:
+            return False
+        if self.is_sleeping or self.is_dragging or self.is_switching or self.is_falling:
+            return False
+        if getattr(self, "_board_open", False):
+            return False
+        if self.current_state:
+            return False
+        return True
+
+    def _pick_walk_target(self):
+        left, right, _area = self._walk_area()
+        current = self.x()
+        if self.walk_activity == "high":
+            span = (180, 560)
+        else:
+            span = (120, 480)
+        for _ in range(4):
+            direction = random.choice((-1, 1))
+            distance = random.randint(*span)
+            target = current + direction * distance
+            if target < left or target > right:
+                target = min(max(target, left), right)
+            if abs(target - current) >= 60:
+                return target
+        # 站在角落时，往反方向找一个够远的点
+        if current - left >= 60:
+            return left
+        if right - current >= 60:
+            return right
+        return None
+
+    def start_walk(self, target_x=None, manual=False):
+        """开始一段横向走动；manual=True 时即使积极性为 off 也允许。"""
+        if not self._can_walk(manual=manual):
+            return False
+        if not self.isVisible():
+            return False
+        if target_x is None:
+            target_x = self._pick_walk_target()
+        if target_x is None:
+            return False
+        left, right, _area = self._walk_area()
+        target_x = min(max(int(target_x), left), right)
+        distance = target_x - self.x()
+        if abs(distance) < 20:
+            return False
+        self.walk_dir = 1 if distance > 0 else -1
+        self.walk_target_x = target_x
+        self._walk_x_float = float(self.x())
+        self._walk_last = time.monotonic()
+        self.walk_deadline = time.time() + 12
+        self.is_walking = True
+        self.idle_seconds = 0
+        self.action_cooldown = max(self.action_cooldown, 2.0)
+        cadence = max(2.2, min(3.2, 1.8 + self.walk_speed / 120.0))
+        payload = {"direction": self.walk_dir, "speed": self.walk_speed, "cadence": cadence}
+        self.play_js(f"if (window.startGait) window.startGait({json.dumps(payload)})")
+        self.walk_timer.start()
+        return True
+
+    def stop_walk(self, reason=""):
+        if not self.is_walking:
+            return
+        self.is_walking = False
+        self.walk_timer.stop()
+        self.play_js("if (window.stopGait) window.stopGait()")
+        if self.walk_activity in WALK_PRESETS:
+            lo, hi, _chance = self._walk_preset()
+            self.next_walk_at = time.time() + random.uniform(lo, hi)
+        else:
+            self.next_walk_at = time.time() + 3600
+        if reason == "edge":
+            self.walk_dir = -self.walk_dir
+            self.play_js(f"if (window.setGaitDirection) window.setGaitDirection({self.walk_dir})")
+
+    def _walk_tick(self):
+        if not self.is_walking:
+            self.walk_timer.stop()
+            return
+        now = time.monotonic()
+        dt = max(0.0, min(0.1, now - self._walk_last))
+        self._walk_last = now
+        if time.time() >= self.walk_deadline:
+            self.stop_walk("timeout")
+            return
+        if self.is_dragging or self.is_sleeping or self.current_state or getattr(self, "_board_open", False):
+            self.stop_walk("interrupt")
+            return
+        left, right, _area = self._walk_area()
+        next_x = self._walk_x_float + self.walk_speed * dt * self.walk_dir
+        clamped = min(max(next_x, left), right)
+        edge_hit = abs(clamped - next_x) > 0.01
+        reached = (self.walk_dir > 0 and clamped >= self.walk_target_x) or \
+                  (self.walk_dir < 0 and clamped <= self.walk_target_x)
+        if edge_hit:
+            clamped = left if clamped <= left else right
+        self._walk_x_float = clamped
+        new_x = int(round(clamped))
+        if new_x != self.x():
+            self.move(new_x, self.y())
+        if edge_hit:
+            self.stop_walk("edge")
+        elif reached:
+            self.stop_walk("target")
+
+    def toggle_walk(self):
+        if self.is_walking:
+            self.stop_walk("manual")
+        else:
+            self.start_walk(manual=True)
+
+    def maybe_walk(self):
+        if not self._can_walk():
+            return False
+        if time.time() < self.next_walk_at:
+            return False
+        _lo, _hi, chance = self._walk_preset()
+        if random.random() >= chance:
+            # 这次先不走，过几秒再掷一次，避免“到点必走”的机械感
+            self.next_walk_at = time.time() + random.uniform(6, 14)
+            return False
+        return self.start_walk()
+
+    def update_idle_state(self):
+        if self.current_state and time.time() >= self.state_exit_at:
+            self.leave_state()
+        if self.is_walking:
+            # 走动算活动，不累积睡眠计时
+            self.idle_seconds = 0
+        if self.action_cooldown > 0:
+            self.action_cooldown -= 1
+            return
+        if not self.is_sleeping and not self.is_switching and not self.is_walking:
+            self.idle_seconds += 1
+            if self.idle_seconds >= SLEEP_THRESHOLD: self.sleep()
+
+    def sleep(self):
+        self.stop_walk("sleep")
+        self.is_sleeping = True
+        self.play_action('sleep')
+        self.play_action_voice("sleep")
+
+    def wake_up(self):
+        if self.is_sleeping:
+            self.is_sleeping = False
+            pygame.mixer.stop()
+        self.idle_seconds = 0
+
+    def random_action(self):
+        if self.is_sleeping or self.is_dragging or self.is_switching or self.is_walking: return
+        if self.action_cooldown > 0:  # 👈 核心：冷却中直接跳过，不许动！
+            return
+        # 散步优先：到点了就出门溜达一圈，不再叠加 idle 动作
+        if self.maybe_walk():
+            return
+        self.idle_seconds = self.idle_seconds // 2
+
+        # 小概率随机切换角色形态，让 idle 动作在 special/channel 间自然变化
+        if self.character_states:
+            roll = random.random()
+            if not self.current_state and roll < 0.06:
+                self.enter_state(random.choice(list(self.character_states)))
+                return
+            if self.current_state and roll < 0.10:
+                self.leave_state()
+                return
+
+        # 15% 概率放个技能或大招（动作幅度大）
+        if random.random() < 0.15 and self.skills_data:
+            skill = random.choice(self.skills_data)
+            self.execute_skill_from_board(skill["id"])
+            return
+
+        # 🎯 核心改进：动态生成安全的小动作池
+        # 我们允许包含 idle, posture, giddy, victory, born 这些词根的动作（包括它们的 _special 变体）
+        safe_prefixes = ["idle", "posture", "giddy", "victory", "born"]
+        action_pool = []
+
+        for anim in self.available_animations:
+            # 1. 排除技能动作（已有独立逻辑）
+            if anim.startswith(("skill", "unique")):
+                continue
+
+            # 2. 排除负面状态和睡眠（避免小人一直挨打或睡觉）
+            if anim.startswith(("hit", "die", "freeze", "sleep")):
+                continue
+
+            # 3. 形态专属动作只在对应形态里用
+            parsed = self.parse_state_anim(anim)
+            if parsed:
+                _action, state = parsed
+                if not self.current_state or state != self.current_state:
+                    continue
+
+            # 4. 只要名字包含安全前缀（比如 idle_special, victory_special），就加入池子
+            if any(anim.startswith(p) for p in safe_prefixes):
+                action_pool.append(anim)
+
+        # 5. 如果没找到（极小概率的极端模型），退回固定的 posture 兜底
+        if action_pool:
+            action = random.choice(action_pool)
+        else:
+            action = "posture"
+
+        self.play_action(action)
+
+    def play_js(self, js_code):
+        self.web_view.page().runJavaScript(js_code)
+
+    def update_gravity(self):
+        if not self.is_falling:
+            return
+
+        try:
+            # 1. 重力加速下落
+            self.velocity_y += self.gravity
+
+            # 👈 新增：记录整个下落过程中的最高速度
+            if self.velocity_y > self.max_fall_speed:
+                self.max_fall_speed = self.velocity_y
+
+            new_y = self.y() + int(self.velocity_y)
+
+            # 2. 横向惯性移动
+            new_x = self.x() + int(self.velocity_x)
+            self.velocity_x *= self.friction
+            if abs(self.velocity_x) < 0.5:
+                self.velocity_x = 0
+
+            # 3. 屏幕边界碰撞检测
+            screen = QApplication.screenAt(self.frameGeometry().center())
+            if not screen: screen = QApplication.primaryScreen()
+            geo = screen.availableGeometry()
+
+            if new_x < geo.left():
+                new_x = geo.left()
+                self.velocity_x = -self.velocity_x * 0.6
+            elif new_x + self.width() > geo.right():
+                new_x = geo.right() - self.width()
+                self.velocity_x = -self.velocity_x * 0.6
+
+            # 4. Y轴落地判定（Q弹版本）
+            ground_y = geo.bottom() - self.height()
+            if new_y >= ground_y:
+                self.move(new_x, ground_y)
+
+                self.velocity_y = -self.velocity_y * 0.6
+                self.velocity_x *= 0.7
+
+                # 如果反弹速度太小，直接判定为彻底落地
+                if abs(self.velocity_y) < 3:
+                    self.is_falling = False
+                    self.velocity_y = 0
+                    self.velocity_x = 0
+                    self.falltimes += 1 if self.falltimes <= 2 else 0
+
+                    print(f"💥 彻底落地！本次最大下落速度: {self.max_fall_speed:.2f}")
+
+                    # 🎯 核心修复：根据最大下落速度决定落地姿势
+                    if self.max_fall_speed > 42 and self.falltimes > 1:
+                        # 极高高度：重重摔下（受击）
+                        action = "hit"
+                        self.play_js(f"window.playAction('{action}')")
+                        self.play_action_voice(action, force=True)
+                        self.action_cooldown = 2.0
+
+                    elif self.max_fall_speed > 26:
+                        # 中等高度：直接摔晕/吓睡过去
+                        print("😵 摔得有点晕，直接睡过去吧...")
+                        if self.falltimes > 1:
+                            self.sleep() # 👈 调用自带的 sleep 方法，会进入睡眠状态并播放语音
+
+                    else:
+                        # 极低高度：愣住/僵住（动静最小）
+                        action = "freeze"
+                        self.play_js(f"window.playAction('{action}')")
+                        self.play_action_voice(action, force=True)
+                        self.action_cooldown = 1.0
+
+                else:
+                    print(f"🏀 弹跳！反弹速度: {self.velocity_y:.2f}")
+            else:
+                # 5. 还在空中，更新坐标
+                self.move(new_x, new_y)
+
+        except Exception as e:
+            print(f"❌ 重力计算发生致命错误: {e}")
+            self.is_falling = False
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.long_press_timer.stop()
+            self.wake_up()
+
+            if not self.is_dragging and not self.long_press_triggered:
+                # 普通点击
+                action = random.choice(["posture", "giddy"])
+                self.action_cooldown = 2.5
+                self.play_action_voice(action, force=True)  # 👈 强制打断
+                self.play_js(f"window.playAction('{action}')")
+            elif self.is_dragging:
+                # 拖拽松手
+                screen = QApplication.screenAt(self.frameGeometry().center())
+                if not screen: screen = QApplication.primaryScreen()
+                ground_y = screen.availableGeometry().bottom() - self.height()
+
+                if self.y() < ground_y - 10:
+                    self.is_falling = True
+                    self.velocity_y = 0
+                    self.max_fall_speed = 0  # 👈 新增：每次掉落前重置记录
+                    # 👈 核心：限制一下最大甩动速度，防止瞬间飞出宇宙
+                    self.velocity_x = max(-30, min(30, self.velocity_x))
+                else:
+                    self.velocity_x = 0
+
+            self.is_dragging = False
+            event.accept()
+    def closeEvent(self, event):
+        """当触发退出时，确保托盘图标也一起清理掉"""
+        if hasattr(self, 'tray_icon') and self.tray_icon.isVisible():
+            self.tray_icon.hide()
+        event.accept()
+        QApplication.quit()
+
+    def moveEvent(self, event):
+        super().moveEvent(event)
+        # 桌宠被拖动/下落时，技能盘跟着走，避免压住字幕
+        board = getattr(self, "skill_board", None)
+        if board is not None and board.isVisible():
+            board.reposition()
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.stop_walk("click")
+            self.wake_up()
+            # 🎯 新增：如果正在下落，按住了就暂停掉落
+            self.is_falling = False
+            self.velocity_y = 0
+
+            self.press_pos = event.globalPosition().toPoint()
+            self.drag_position = self.press_pos - self.frameGeometry().topLeft()
+            self.is_dragging = False
+            self.long_press_triggered = False
+            self.long_press_timer.start(LONG_PRESS_MS)
+            event.accept()
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.LeftButton:
+            self.stop_walk("chat")
+            self.long_press_timer.stop()
+            self.is_dragging = False
+
+            # 弹出我们自定义的、定位在头顶的输入框
+            dialog = ChatDialog(self)
+            dialog.exec()
+
+            event.accept()
+
+    def mouseMoveEvent(self, event):
+        if event.buttons() == Qt.LeftButton:
+            if (event.globalPosition().toPoint() - self.press_pos).manhattanLength() > 5:
+                self.stop_walk("drag")
+                self.is_dragging = True
+                self.long_press_timer.stop()
+
+                # 👈 新增：计算鼠标横向拖拽的速度
+                current_mouse_x = event.globalPosition().toPoint().x()
+                self.velocity_x = (current_mouse_x - self.last_mouse_x) * 0.8  # 系数可以微调
+                self.last_mouse_x = current_mouse_x
+
+                self.move(event.globalPosition().toPoint() - self.drag_position)
+            event.accept()
+
+    def contextMenuEvent(self, event):
+        print("【UI】触发右键菜单")
+        self.stop_walk("menu")
+        self.wake_up()
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { background-color: #333; color: white; border: 1px solid #555; } QMenu::item:selected { background-color: #555; } QMenu::separator { height: 1px; background: #555; margin: 5px 0; }")
+
+        # 1. 切换角色：同一角色的皮肤收进一个二级菜单
+        switch_menu = menu.addMenu(i18n.t("menu_switch_char"))
+        char_root = "characters"
+        if os.path.exists(char_root):
+            dirs = sorted(d for d in os.listdir(char_root)
+                          if os.path.isdir(os.path.join(char_root, d)))
+            groups = {}
+            for d in dirs:
+                base = re.sub(r'(_\d+)?(_insight2)?$', '', d) or d
+                groups.setdefault(base, []).append(d)
+            for base in sorted(groups):
+                items = groups[base]
+                if len(items) == 1:
+                    name = items[0]
+                    action = QAction(name, self)
+                    if name == self.current_char:
+                        action.setCheckable(True)
+                        action.setChecked(True)
+                    action.triggered.connect(lambda checked, n=name: self.switch_character(n))
+                    switch_menu.addAction(action)
+                    continue
+                sub_menu = switch_menu.addMenu(base)
+                for name in items:
+                    action = QAction(name, self)
+                    if name == self.current_char:
+                        action.setCheckable(True)
+                        action.setChecked(True)
+                    action.triggered.connect(lambda checked, n=name: self.switch_character(n))
+                    sub_menu.addAction(action)
+
+        menu.addSeparator()
+
+        # 2. 播放动作（包含普通动作和连招）
+        if self.available_animations:
+            anim_menu = menu.addMenu(i18n.t("menu_actions"))
+
+            uniques = sorted([a for a in self.available_animations if a.startswith("unique")],
+                             key=lambda x: [int(c) if c.isdigit() else c for c in re.split(r'(\d+)', x)])
+            other_anims = [a for a in self.available_animations if a not in uniques]
+
+            for a in other_anims:
+                act = QAction(a, self)
+                act.triggered.connect(lambda checked, name=a: self.play_action(name))
+                anim_menu.addAction(act)
+
+            if uniques:
+                anim_menu.addSeparator()
+                combo_act = QAction(f"🔥 {i18n.t('menu_play')} ({len(uniques)})", self)
+                combo_act.triggered.connect(lambda: self.play_sequence(uniques))
+                anim_menu.addAction(combo_act)
+
+        # 2.5 切换角色形态（special / channel …）
+        if self.character_states:
+            state_menu = menu.addMenu(i18n.t("menu_states"))
+            for state in self.character_states:
+                label = self.STATE_LABELS.get(state, state)
+                act = QAction(label, self)
+                act.setCheckable(True)
+                act.setChecked(state == self.current_state)
+                act.triggered.connect(lambda checked, s=state: self.enter_state(s))
+                state_menu.addAction(act)
+            if self.current_state:
+                back_act = QAction(i18n.t("menu_state_off"), self)
+                back_act.triggered.connect(self.leave_state)
+                state_menu.addAction(back_act)
+
+        # 2.6 散步（手动）
+        walk_label = i18n.t("menu_walk_stop") if self.is_walking else i18n.t("menu_walk")
+        walk_act = QAction(walk_label, self)
+        walk_act.triggered.connect(self.toggle_walk)
+        menu.addAction(walk_act)
+
+        # 3. 闲聊分类
+        chats = self.char_config.get("idle_chats", {})
+        if chats:
+            chat_menu = menu.addMenu(i18n.t("menu_idle_chat"))
+            for key, pool in chats.items():
+                act = QAction(key, self)
+                act.triggered.connect(lambda checked, p=pool: self.play_sound(os.path.splitext(random.choice(p))[0]))
+                chat_menu.addAction(act)
+
+        # 4. 播放所有语音
+        if self.sound_cache:
+            sound_menu = menu.addMenu(i18n.t("menu_sounds"))
+            for s_name in sorted(self.sound_cache.keys()):
+                act = QAction(s_name, self)
+                act.triggered.connect(lambda checked, name=s_name: self.play_sound(name))
+                sound_menu.addAction(act)
+
+        menu.addSeparator()
+        stop_action = QAction(i18n.t("menu_stop_talk"), self)
+        stop_action.triggered.connect(self.stop_ai_speaking)
+        menu.addAction(stop_action)
+
+        forget_action = QAction(i18n.t("menu_forget"), self)
+        forget_action.triggered.connect(self.forget_ai_history)
+        menu.addAction(forget_action)
+
+        exit_action = QAction(i18n.t("menu_quit"), self)
+        exit_action.triggered.connect(QApplication.quit)
+        menu.addAction(exit_action)
+
+        menu.exec(event.globalPos())
+
+
+def start_pet():
+    ensure_web_assets()
+    QApplication.setAttribute(Qt.AA_ShareOpenGLContexts)
+    server_thread = threading.Thread(target=start_server, daemon=True)
+    server_thread.start()
+
+    app = QApplication(sys.argv)
+    pet = DesktopPet()
+    pet.show()
+    app.exec()
+
+if __name__ == '__main__':
+    start_pet()

@@ -1,0 +1,49 @@
+# --- Runtime / user data ---------------------------------------------------
+# Never commit real configuration or API keys (DPAPI ciphertext is still
+# machine-bound secret material).
+setting.txt
+ai_config.json
+app_config.json
+userdata/
+backup/
+*.log
+
+# --- Game assets & bulk data ----------------------------------------------
+# Copyrighted Reverse: 1999 assets, downloads, backups and local media.
+characters/
+res/
+backup.rar
+*.rar
+
+# --- Build output ----------------------------------------------------------
+dist/
+build/
+build_out/
+*.spec.bak
+
+# --- Vendor binaries -------------------------------------------------------
+# Keep vendor/swiftshader/README.md, ignore the redistributed binaries.
+vendor/prereq/*.exe
+vendor/**/*.dll
+
+# --- Python / tooling ------------------------------------------------------
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# --- Editors / OS ----------------------------------------------------------
+.idea/
+.vscode/
+Thumbs.db
+desktop.ini
+
+# --- Qoder index caches ----------------------------------------------------
+.qoder/cache/
+.qoder/index/
+
+# --- Scratch screenshots / probes -----------------------------------------
+_*.png
+_probe_*.py
+_tmp*

@@ -1,0 +1,79 @@
+重返未来 1999 - 桌面宠物 (Reverse: 1999 Desktop Pet)
+Reverse: 1999 Desktop Pet
+Copyright (c) 2023-2024 Micropuppy
+GitHub: github.com/MicropuppyGoForward
+
+本软件包含两部分内容：源代码 与 第三方游戏资产（模型、音频、图像等）。请仔细阅读以下许可条款。
+This software contains two parts: source code and third-party game assets (models, audio, images, etc.). Please read the following terms carefully.
+
+如中英文表述不一致，以中文原版为准；英文译文仅为方便阅读。
+If there is any discrepancy between the Chinese and English versions, the Chinese version shall prevail. The English translation is provided for convenience only.
+
+════════════════════════════════════════════════════════════
+📜 第一部分：源代码许可 / Part 1 — Source Code License
+════════════════════════════════════════════════════════════
+
+【中文】
+本项目中的原创源代码部分（包括但不限于 Python 脚本、HTML、CSS 及 JavaScript 逻辑）采用 MIT 许可证进行开源。
+
+你可以自由地使用、复制、修改、合并、发布、分发、再许可和/或销售本软件源代码的副本，但需满足以下条件：
+
+上述版权声明和本许可声明应包含在本软件的所有副本或主要部分中。
+
+本软件是“按原样”提供的，不提供任何形式的明示或暗示担保。
+
+【English】
+The original source code of this project (including but not limited to Python scripts, HTML, CSS, and JavaScript logic) is open-sourced under the MIT License.
+
+You are free to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the source code, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED.
+
+════════════════════════════════════════════════════════════
+🚫 第二部分：游戏资产与数据限制 / Part 2 — Game Assets & Data Restrictions
+════════════════════════════════════════════════════════════
+
+【中文】
+本软件涉及的《重返未来：1999》（Reverse: 1999）相关的所有视觉、音频、文本及模型资源（包括但不限于 Spine/Live2D 模型、语音文件、技能图标、游戏文本），其知识产权均归 广州深蓝互动网络科技有限公司（Bluepoch）所有。
+
+关于本软件中提取、下载或展示的游戏资产，受以下严格限制：
+
+- 严禁商业用途：任何人不得将本软件或以本软件为基础提取的资产用于任何形式的商业盈利行为（包括但不限于出售、捆绑销售、接受打赏、广告变现等）。
+- 仅供个人学习与交流：本软件的资产抓取功能（Spider）仅供个人技术学习与桌宠美化使用。
+- 24 小时删除原则：请在下载、体验或测试后 24 小时内删除从本软件获取的所有游戏资产。若您喜欢该游戏，请支持官方正版。
+
+【English】
+All visual, audio, textual, and model resources related to Reverse: 1999 (including but not limited to Spine/Live2D models, voice files, skill icons, and game text) are the intellectual property of Guangzhou Bluepoch Co., Ltd. (Bluepoch).
+
+The game assets extracted, downloaded, or displayed by this software are subject to the following strict restrictions:
+
+- No commercial use: No one may use this software or any assets extracted with it for any form of commercial profit (including but not limited to selling, bundling, accepting tips or donations, or ad monetization).
+- Personal study and exchange only: The asset scraping feature (Spider) is intended solely for personal technical learning and desktop pet customization.
+- 24-hour deletion rule: Please delete all game assets obtained through this software within 24 hours after downloading, experiencing, or testing them. If you enjoy the game, please support the official release.
+
+════════════════════════════════════════════════════════════
+⚠️ 第三部分：免责声明 / Part 3 — Disclaimer
+════════════════════════════════════════════════════════════
+
+【中文】
+- 非官方声明：本软件为第三方粉丝制作的同人作品（Fan-made），与 深蓝互动（Bluepoch）官方无任何关联。
+- 风险自担：本软件使用了网页自动化抓包技术获取公开数据。开发者不对因使用本软件导致的任何账号封禁、数据丢失、计算机损坏或其他法律纠纷承担任何责任。
+- 不提供担保：本软件按“原样”提供，不附带任何明示或暗示的保证。开发者不对软件的无中断运行或错误纠正作出承诺。
+
+【English】
+- Unofficial: This software is a third-party fan-made work with no affiliation whatsoever with Bluepoch.
+- Use at your own risk: This software uses web automation to obtain publicly available data. The developer assumes no responsibility for any account bans, data loss, computer damage, or other legal disputes resulting from the use of this software.
+- No warranty: This software is provided "as is", without any express or implied warranties. The developer does not guarantee uninterrupted operation or correction of errors.
+
+════════════════════════════════════════════════════════════
+🙏 第三方开源库致谢 / Third-Party Acknowledgements
+════════════════════════════════════════════════════════════
+
+This project would not be possible without the following open-source software:
+
+- PySide6 (LGPL-3.0)
+- Pygame (LGPL-2.1)
+- Spine Runtimes (Spine Runtimes License)
+- uttu.merui.net (data resource site — thanks for the selfless contribution from the fan community)

@@ -1,0 +1,20 @@
+* text=auto
+
+# build.bat must stay CRLF: cmd.exe misparses the batch file otherwise.
+*.bat text eol=crlf
+
+*.py text eol=lf
+*.md text eol=lf
+*.json text eol=lf
+*.html text eol=lf
+*.js text eol=lf
+*.txt text eol=lf
+
+*.png binary
+*.webp binary
+*.ico binary
+*.dll binary
+*.exe binary
+*.ogg binary
+*.skel binary
+*.atlas binary

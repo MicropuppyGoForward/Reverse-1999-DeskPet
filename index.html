@@ -1,0 +1,583 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <title>Desktop Pet</title>
+    <script src="spine-player.js"></script>
+    <style>
+        html, body { 
+            margin: 0; padding: 0; width: 100vw; height: 100vh; 
+            background-color: transparent; overflow: hidden; pointer-events: none; 
+        }
+        /* 👇 新增：字幕框样式 */
+        #subtitle-box {
+            position: absolute;
+            top: 20px; /* 放在头顶，如果放底部改 bottom: 20px; */
+            left: 50%;
+            transform: translateX(-50%);
+            width: 75%;
+            max-width: 250px;
+            min-height: 40px; /* 防止刚弹出来还没打字时框太小 */
+            background-color: rgba(20, 20, 20, 0.85); /* 深色半透明背景 */
+            color: #f0f0f0;
+            padding: 10px 14px;
+            border-radius: 8px;
+            font-size: 13px; /* 字体大小，觉得大了可以调小 */
+            font-family: "Microsoft YaHei", sans-serif;
+            text-align: left;
+            line-height: 1.6;
+            border: 1px solid rgba(255, 255, 255, 0.15);
+            box-shadow: 0 4px 12px rgba(0,0,0,0.6);
+            opacity: 0;
+            transition: opacity 0.3s ease;
+            pointer-events: none;
+            white-space: pre-wrap; /* 让 \n 生效 */
+            max-height: 58%;
+            overflow: hidden;
+            display: none;
+            z-index: 9999;
+        }
+        #player-container { 
+            position: absolute; left: 0; bottom: 0; display: block;
+            width: 100vw; height: var(--stage-h, 100vh);
+            transform-origin: bottom center; 
+        }
+        /* 走动时的脚下影子与扬尘 */
+        #gait-shadow {
+            position: absolute; left: 50%; bottom: 1px;
+            width: 104px; height: 14px; margin-left: -52px;
+            border-radius: 50%;
+            background: radial-gradient(ellipse at center, rgba(0,0,0,0.30) 0%, rgba(0,0,0,0.16) 48%, rgba(0,0,0,0) 72%);
+            opacity: 0; transition: opacity 0.25s ease;
+            pointer-events: none; z-index: 5;
+        }
+        #gait-shadow.on { opacity: 1; }
+        #gait-dust {
+            position: absolute; left: 50%; bottom: 0;
+            width: 0; height: 0; pointer-events: none; z-index: 4;
+        }
+        .gait-dot {
+            position: absolute; width: var(--s, 8px); height: var(--s, 8px);
+            margin-left: calc(var(--s, 8px) / -2);
+            border-radius: 50%;
+            background: rgba(172, 160, 140, var(--a, 0.5));
+            filter: blur(0.6px);
+            animation: gait-trail var(--dur, 0.85s) ease-out forwards;
+        }
+        @keyframes gait-trail {
+            0% {
+                transform: translate(0, 0) scale(0.55);
+                opacity: var(--a, 0.55);
+            }
+            35% {
+                opacity: calc(var(--a, 0.55) * 0.75);
+            }
+            100% {
+                transform: translate(var(--dx, -18px), var(--dy, -12px)) scale(var(--grow, 1.9));
+                opacity: 0;
+            }
+        }
+    </style>
+</head>
+<body>
+<script>
+    // 画质兜底：低 DPI 屏幕时用 2x 后备缓冲渲染，再由浏览器缩小显示，减少锯齿与细节丢失
+    (function () {
+        const base = window.devicePixelRatio || 1;
+        window.__SPINE_DPR = Math.max(base, 2);
+    })();
+</script>
+
+    <div id="gait-shadow"></div>
+    <div id="gait-dust"></div>
+    <div id="player-container"></div>
+    <div id="subtitle-box"></div>
+    <script>
+        // 防崩溃护盾：重写底层边界计算，防止 skill2 的 NaN 破坏画面
+        window.addEventListener('DOMContentLoaded', () => {
+            if (typeof spine !== 'undefined' && spine.Skeleton) {
+                const originalGetBounds = spine.Skeleton.prototype.getBounds;
+                spine.Skeleton.prototype.getBounds = function(...args) {
+                    try {
+                        return originalGetBounds.apply(this, args);
+                    } catch (e) {
+                        return { offsetX: 0, offsetY: 0, width: 200, height: 200 }; 
+                    }
+                };
+            }
+        });
+
+        let petPlayer = null;
+        let actionQueue = [];
+        let isPlaying = false;
+        let idleAnimation = "idle";
+        window.availableAnimations = [];
+
+        // 走动步态状态
+        let baseScale = 1;
+        let stageOffsetY = 0;
+        let walkLean = 0;
+        let gait = { active: false, raf: 0 };
+
+        window.addEventListener("DOMContentLoaded", function() {
+            const urlParams = new URLSearchParams(window.location.search);
+            const skelPath = urlParams.get('skel');
+            const atlasPath = urlParams.get('atlas');
+            const scaleParam = parseFloat(urlParams.get('scale')) || 0.45;
+            // 舞台高度固定为桌宠的完整高度：窗口只显示舞台底部，字幕出现时才向上展开
+            const stageHeight = parseInt(urlParams.get('stage')) || 0;
+
+            if (!skelPath || !atlasPath) return;
+
+            if (stageHeight > 0) {
+                document.documentElement.style.setProperty('--stage-h', stageHeight + 'px');
+            }
+
+            const container = document.getElementById("player-container");
+            baseScale = scaleParam;
+            applyBodyTransform();
+
+            const player = new spine.SpinePlayer("player-container", {
+                binaryUrl: skelPath,
+                atlasUrl: atlasPath,
+                animation: "idle",
+                alpha: true,
+                premultipliedAlpha: false,
+                showControls: false,
+                debug: false,
+                
+                // 🎯 坚守底线：绝不开启 autoCenter，防止底层崩溃
+                autoCenter: false, 
+                fitToCanvas: false, 
+                
+                // 提供一个足够大的安全视口，不裁剪任何模型
+                viewport: {
+                    x: -500, y: -500, width: 1000, height: 1000, 
+                    padLeft: 0, padRight: 0, padTop: 0, padBottom: 0
+                },
+
+                success: function(inst) {
+                    petPlayer = inst;
+                    window.petPlayer = inst;
+                    
+                    // 👈 立刻设置坐标，不要延迟。因为现在是 idle，不影响后续。
+                    inst.skeleton.scaleX = 2.0; 
+                    inst.skeleton.scaleY = 2.0; 
+                    inst.skeleton.x = 0; 
+                    inst.skeleton.y = -550; 
+
+                    try {
+                        if (inst.animationState && inst.animationState.getCurrent(0) && inst.animationState.getCurrent(0).animation) {
+                            const skeleton = inst.animationState.getCurrent(0).animation.timeline.skeleton;
+                            window.availableAnimations = skeleton.data.animations.map(a => a.name);
+                        } else if (inst.skeleton && inst.skeleton.data) {
+                            window.availableAnimations = inst.skeleton.data.animations.map(a => a.name);
+                        }
+                        console.log("✅ 模型加载成功，动作列表:", window.availableAnimations);
+                        document.title = "READY"; 
+                    } catch(e) {
+                        console.error("❌ 提取动作列表失败", e);
+                    }
+
+                    inst.animationState.addListener({
+                        complete: function(trackEntry) {
+                            const animName = trackEntry.animation ? trackEntry.animation.name : "";
+                            if (actionQueue.length > 0) {
+                                playNextInQueue();
+                            } else if (animName !== idleAnimation && animName !== "sleep") {
+                                isPlaying = false;
+                                safeSetAnimation(inst, idleAnimation, true);
+                            } else if (animName === "sleep") {
+                                safeSetAnimation(inst, "sleep", true);
+                            }
+                        }
+                    });
+                }
+            });
+        });
+
+        function safeSetAnimation(inst, animName, loop) {
+            try {
+                inst.setAnimation(animName, loop);
+            } catch (e) {
+                console.warn(`⚠️ 播放 ${animName} 失败，跳过:`, e);
+            }
+        }
+
+        function playNextInQueue() {
+            if (actionQueue.length > 0) {
+                let nextAction = actionQueue.shift();
+                isPlaying = true;
+                safeSetAnimation(petPlayer, nextAction, false); 
+            }
+        }
+
+        window.setIdleAnimation = function(name) {
+            idleAnimation = (name && name !== "") ? name : "idle";
+        };
+
+        // 统一管理 #player-container 的 transform：舞台偏移 + 走动前倾 + 缩放
+        function applyBodyTransform() {
+            const container = document.getElementById('player-container');
+            if (!container) return;
+            const parts = [];
+            if (stageOffsetY) parts.push(`translateY(${Math.round(stageOffsetY)}px)`);
+            if (walkLean) parts.push(`rotate(${walkLean.toFixed(2)}deg)`);
+            if (baseScale && Math.abs(baseScale - 1) > 0.001) parts.push(`scale(${baseScale})`);
+            container.style.transform = parts.join(' ') || 'none';
+        }
+        window.applyBodyTransform = applyBodyTransform;
+
+        // 形态变化时：舞台变高 + 反向缩放，保持角色视觉大小不变
+        window.setStageMetrics = function(stageH, scale, offsetY) {
+            const root = document.documentElement;
+            const clamped = Math.max(120, Math.round(stageH || 0));
+            root.style.setProperty('--stage-h', clamped + 'px');
+            stageOffsetY = offsetY || 0;
+            if (typeof scale === 'number' && scale > 0 && Math.abs(scale - 1) > 0.001) {
+                baseScale = scale;
+            }
+            applyBodyTransform();
+            requestAnimationFrame(() => {
+                try {
+                    if (window.petPlayer && window.petPlayer.sceneRenderer &&
+                        window.petPlayer.sceneRenderer.resize) {
+                        window.petPlayer.sceneRenderer.resize(1);
+                    }
+                } catch (e) {}
+            });
+        };
+
+        // ================= 走动步态 =================
+        // 游戏素材没有走路动画，这里用整体姿态模拟：横向摆动 + 上下起伏 + 朝向翻转 + 扬尘/影子。
+        // 若未来某个模型自带 walk/run 动画，则优先循环播放该动画，并减小程序化摆动。
+        function gaitFindWalkClip() {
+            const anims = window.availableAnimations || [];
+            return anims.find(n => /^(walk|run|move|march|stroll)/i.test(n)) || "";
+        }
+
+        // 素材默认朝左：向右走（dir>0）时镜像，向左走用原始朝向。
+        function gaitFacingSign(dir) {
+            return dir > 0 ? -1 : 1;
+        }
+
+        function gaitSetFacing(dir) {
+            if (petPlayer && petPlayer.skeleton) {
+                petPlayer.skeleton.scaleX = 2.0 * gaitFacingSign(dir);
+            }
+        }
+
+        // 拖尾：在脚后方持续冒出小尘团，向移动反方向飘散并淡出。
+        function gaitSpawnTrail(dir, count, strong) {
+            const layer = document.getElementById('gait-dust');
+            if (!layer) return;
+            if (layer.childElementCount > 70) return;
+            const behind = -dir;
+            for (let i = 0; i < count; i++) {
+                const dot = document.createElement('div');
+                dot.className = 'gait-dot';
+                const baseX = behind * (10 + Math.random() * 44) + (Math.random() * 16 - 8);
+                const baseY = 2 + Math.random() * 12;
+                const size = (strong ? 7 : 4) + Math.random() * 5;
+                dot.style.left = baseX.toFixed(1) + 'px';
+                dot.style.bottom = baseY.toFixed(1) + 'px';
+                dot.style.setProperty('--s', size.toFixed(1) + 'px');
+                dot.style.setProperty('--dx', (behind * (10 + Math.random() * 28)).toFixed(1) + 'px');
+                dot.style.setProperty('--dy', (-(4 + Math.random() * 18)).toFixed(1) + 'px');
+                dot.style.setProperty('--dur', (0.7 + Math.random() * 0.5).toFixed(2) + 's');
+                dot.style.setProperty('--a', (0.32 + Math.random() * 0.28).toFixed(2));
+                dot.style.setProperty('--grow', (1.5 + Math.random() * 0.9).toFixed(2));
+                layer.appendChild(dot);
+                setTimeout(() => dot.remove(), 1250);
+            }
+        }
+
+        function gaitShadow(on) {
+            const shadow = document.getElementById('gait-shadow');
+            if (shadow) shadow.classList.toggle('on', !!on);
+        }
+
+        window.startGait = function(opts) {
+            try {
+                if (!petPlayer || !petPlayer.skeleton) return false;
+                window.stopGait(true);
+                const dir = (opts && opts.direction < 0) ? -1 : 1;
+                const cadence = Math.max(1.5, Math.min(4.0, (opts && opts.cadence) || 2.6));
+                const clip = gaitFindWalkClip();
+                const sway = clip ? 1.0 : 2.5;
+                gait = {
+                    active: true,
+                    dir: dir,
+                    cadence: cadence,
+                    started: performance.now(),
+                    lastStep: -1,
+                    lastNow: performance.now(),
+                    emit: 0,
+                    clip: clip,
+                    sway: sway,
+                };
+                gaitSetFacing(dir);
+                walkLean = dir * 0.9;
+                applyBodyTransform();
+                gaitShadow(true);
+                if (clip) {
+                    // 有真正的走路动画时循环播放它
+                    actionQueue = [];
+                    isPlaying = true;
+                    safeSetAnimation(petPlayer, clip, true);
+                } else {
+                    safeSetAnimation(petPlayer, idleAnimation, true);
+                }
+                const tick = function(now) {
+                    if (!gait.active) return;
+                    const t = (now - gait.started) / 1000;
+                    const phase = t * Math.PI * 2 * gait.cadence;
+                    const sk = petPlayer && petPlayer.skeleton;
+                    if (sk) {
+                        sk.x = Math.sin(phase) * gait.sway;
+                        sk.y = -550 - Math.abs(Math.sin(phase)) * 3.5;
+                    }
+                    const stepIndex = Math.floor(phase / Math.PI);
+                    if (stepIndex !== gait.lastStep) {
+                        gait.lastStep = stepIndex;
+                        gaitSpawnTrail(gait.dir, 4, true);
+                    }
+                    // 持续拖尾：每 70ms 左右在脚后补一小团尘，形成连续轨迹
+                    const dt = Math.min(0.05, (now - (gait.lastNow || now)) / 1000);
+                    gait.lastNow = now;
+                    gait.emit = (gait.emit || 0) + dt;
+                    const emitEvery = gait.clip ? 0.15 : 0.05;
+                    if (gait.emit >= emitEvery) {
+                        gait.emit = 0;
+                        gaitSpawnTrail(gait.dir, Math.random() < 0.4 ? 2 : 1, false);
+                    }
+                    gait.raf = requestAnimationFrame(tick);
+                };
+                gait.raf = requestAnimationFrame(tick);
+                return true;
+            } catch (e) {
+                console.warn('startGait failed', e);
+                return false;
+            }
+        };
+
+        window.stopGait = function(immediate) {
+            try {
+                const wasActive = gait.active;
+                gait.active = false;
+                if (gait.raf) cancelAnimationFrame(gait.raf);
+                gait.raf = 0;
+                gaitShadow(false);
+                const sk = petPlayer && petPlayer.skeleton;
+                if (!sk) return;
+                const fromX = sk.x || 0;
+                const fromY = (typeof sk.y === 'number') ? sk.y : -550;
+                const fromLean = walkLean;
+                const dur = immediate ? 0 : 220;
+                const t0 = performance.now();
+                if (!wasActive) {
+                    sk.x = 0;
+                    sk.y = -550;
+                    walkLean = 0;
+                    applyBodyTransform();
+                    return;
+                }
+                const step = function(now) {
+                    const k = dur <= 0 ? 1 : Math.min(1, (now - t0) / dur);
+                    sk.x = fromX * (1 - k);
+                    sk.y = fromY + (-550 - fromY) * k;
+                    walkLean = fromLean * (1 - k);
+                    applyBodyTransform();
+                    if (k < 1) {
+                        requestAnimationFrame(step);
+                    } else {
+                        sk.x = 0;
+                        sk.y = -550;
+                        walkLean = 0;
+                        applyBodyTransform();
+                        if (!gait.clip) safeSetAnimation(petPlayer, idleAnimation, true);
+                    }
+                };
+                requestAnimationFrame(step);
+            } catch (e) {
+                console.warn('stopGait failed', e);
+            }
+        };
+
+        window.setGaitDirection = function(dir) {
+            const d = dir < 0 ? -1 : 1;
+            gait.dir = d;
+            gaitSetFacing(d);
+            walkLean = d * 0.9;
+            applyBodyTransform();
+        };
+
+        window.getGaitState = function() {
+            return { active: !!gait.active, dir: gait.dir || 1 };
+        };
+
+        window.playAction = function(actionName) {
+            if (!petPlayer) return;
+            if (actionName === "idle") actionName = idleAnimation;
+            if (!window.availableAnimations.includes(actionName)) {
+                actionName = idleAnimation;
+                if (!window.availableAnimations.includes(actionName)) actionName = "idle";
+            }
+            actionQueue = []; 
+            isPlaying = true;
+            const isLoop = (actionName === idleAnimation || actionName === "sleep");
+            safeSetAnimation(petPlayer, actionName, isLoop);
+        };
+
+        window.showStatusBadge = function(text) {
+            let badge = document.getElementById("status-badge");
+            if (!badge) {
+                badge = document.createElement("div");
+                badge.id = "status-badge";
+                badge.style.cssText = "position:fixed;top:8px;right:8px;padding:3px 10px;border-radius:10px;" +
+                    "background:rgba(70,25,95,0.78);color:#fff;font-size:12px;z-index:999;" +
+                    "pointer-events:none;transition:opacity .3s;font-family:'Microsoft YaHei',sans-serif;";
+                document.body.appendChild(badge);
+            }
+            if (!text) {
+                badge.style.opacity = "0";
+                return;
+            }
+            badge.textContent = text;
+            badge.style.opacity = "1";
+        };
+
+        window.playComboList = function(animList) {
+            if (!petPlayer || !animList || animList.length === 0) return;
+            let validAnims = animList.filter(name => window.availableAnimations.includes(name));
+            if (validAnims.length > 0) {
+                actionQueue = validAnims;
+                // 直接打断当前 idle 并播放：之前 isPlaying=true 时队列会永远卡住
+                isPlaying = false;
+                playNextInQueue();
+            }
+        };
+                // 👇 智能语速同步版：精确匹配音频时长
+        let typingTimer = null;
+        let nextSentenceTimer = null;
+        let hideDisplayTimer = null; 
+        let subtitleActive = false;
+
+        // 通知主程序：字幕出现了（窗口需要向上展开）还是消失了（可以收起）
+        function setSubtitleActive(active) {
+            if (subtitleActive === active) return;
+            subtitleActive = active;
+            document.title = active ? "SUBTITLE:1" : "SUBTITLE:0";
+        }
+
+        window.hideSubtitle = function() {
+            const box = document.getElementById("subtitle-box");
+            
+            if (typingTimer) clearTimeout(typingTimer);
+            if (nextSentenceTimer) clearTimeout(nextSentenceTimer);
+            if (hideDisplayTimer) clearTimeout(hideDisplayTimer); 
+            
+            box.style.opacity = 0;
+            setSubtitleActive(false);
+            hideDisplayTimer = setTimeout(() => { box.style.display = 'none'; }, 300);
+        };
+
+        window.showSubtitle = function(text, durationSec) {
+            const box = document.getElementById("subtitle-box");
+            if (!text) {
+                window.hideSubtitle();
+                return;
+            }
+            
+            if (typingTimer) clearTimeout(typingTimer);
+            if (nextSentenceTimer) clearTimeout(nextSentenceTimer);
+            if (hideDisplayTimer) clearTimeout(hideDisplayTimer);
+            
+            box.style.display = 'block';
+            void box.offsetWidth; 
+            box.style.opacity = 1;
+            box.innerText = "";
+            setSubtitleActive(true);
+            
+            // 🎯 核心修复 1：建立总控定时器，直接匹配音频时长
+            // 只要音频播完，不管字打没打完，立刻隐藏
+            hideDisplayTimer = setTimeout(() => {
+                window.hideSubtitle();
+            }, durationSec * 1000);
+
+            let sentences = text.split(/(?<=[。！？.!?\n])/).filter(s => s.trim().length > 0);
+            if (sentences.length === 0) sentences = [text];
+
+            // 英文按整词、中文按单字推进，避免把单词拆成字母滚动
+            function tokenize(sentence) {
+                const raw = sentence.match(/[A-Za-z]+(?:['’\-][A-Za-z]+)*\s*|\s+|[\s\S]/g) || [];
+                const tokens = [];
+                for (const piece of raw) {
+                    if (/^\s+$/.test(piece) && tokens.length) {
+                        tokens[tokens.length - 1] += piece;
+                    } else if (piece.trim()) {
+                        tokens.push(piece);
+                    }
+                }
+                return tokens;
+            }
+
+            let totalUnits = 0;
+            const tokenized = sentences.map(item => {
+                const tokens = tokenize(item.trim());
+                totalUnits += tokens.length;
+                return tokens;
+            });
+
+            let totalDurationMs = durationSec * 1000;
+            let typingTimeBudget = totalDurationMs * 0.75;
+            let pauseTimeBudget = totalDurationMs * 0.25;
+            let msPerUnit = typingTimeBudget / Math.max(totalUnits, 1);
+            msPerUnit = Math.max(18, Math.min(120, msPerUnit));
+            let pausePerSentence = pauseTimeBudget / sentences.length;
+
+            function typeNextSentence() {
+                if (tokenized.length === 0) return;
+                const tokens = tokenized.shift();
+                box.innerText = "";
+                let index = 0;
+                function typeToken() {
+                    if (index < tokens.length) {
+                        box.innerText += tokens[index];
+                        index++;
+                        typingTimer = setTimeout(typeToken, msPerUnit);
+                    } else {
+                        nextSentenceTimer = setTimeout(typeNextSentence, pausePerSentence);
+                    }
+                }
+                typeToken();
+            }
+
+            typeNextSentence();
+        };
+
+        // 👇 新增：流式输出专用——整段直出，不做逐字动画
+        window.showSubtitleStream = function(text, durationSec) {
+            const box = document.getElementById("subtitle-box");
+            if (typingTimer) clearTimeout(typingTimer);
+            if (nextSentenceTimer) clearTimeout(nextSentenceTimer);
+            if (hideDisplayTimer) clearTimeout(hideDisplayTimer);
+
+            if (!text) {
+                window.hideSubtitle();
+                return;
+            }
+
+            box.style.display = 'block';
+            void box.offsetWidth;
+            box.style.opacity = 1;
+            box.innerText = text;
+            setSubtitleActive(true);
+
+            if (durationSec > 0) {
+                hideDisplayTimer = setTimeout(() => { window.hideSubtitle(); }, durationSec * 1000);
+            }
+        };
+    </script>
+</body>
+</html>
