@@ -612,6 +612,27 @@ class ChatDialog(QDialog):
         super().showEvent(event)
         self.input_box.setFocus()
 
+def skill_animation_sequence(skill_id, available_animations, skills_data=None):
+    """普通技能的多段动画序列：skill2 / skill2_1 / skill2_2 …（排除形态变体）。"""
+    for item in skills_data or []:
+        if item.get("id") == skill_id:
+            explicit = [name for name in (item.get("sequence") or [])
+                        if name in available_animations]
+            if len(explicit) > 1:
+                return explicit
+            break
+    pattern = re.compile(rf"^{re.escape(skill_id)}(?:_(\d+))?$")
+    found = []
+    for anim in available_animations:
+        match = pattern.match(anim)
+        if match:
+            found.append((int(match.group(1) or 0), anim))
+    if not found:
+        return [skill_id]
+    found.sort()
+    return [anim for _num, anim in found]
+
+
 # ================= 桌宠主窗口 =================
 class DesktopPet(QMainWindow):
     def __init__(self, manager=None, initial_char=None):
@@ -1650,18 +1671,14 @@ class DesktopPet(QMainWindow):
         level = self.skill_levels.get(skill_id, 1)
         enhanced = level >= 3
 
-        # 只播放“当前形态”对应的那一个施法动作：平时 skill1，吟唱时 skill1_channel（若有）。
-        # 之前把 skill1 / skill1_1 / skill1_channel 全部排队播放，会出现“一次点击做两次动作”和形态不对应。
+        # 普通技能也可能由多段动画组成（如 bkornblume 的 skill2 / skill2_1 / skill2_2）；
+        # 但形态专属施法动作（skill1_channel 等）仍只播放单个。
         cast_anim = self._resolve_anim(skill_id)
-        if cast_anim in self.available_animations:
+        if cast_anim != skill_id and cast_anim in self.available_animations:
             self.play_sequence([cast_anim])
         else:
-            seq = [skill_id]
-            for s in self.skills_data:
-                if s["id"] == skill_id:
-                    seq = s.get("sequence", [skill_id])
-                    break
-            self.play_sequence(seq)
+            self.play_sequence(
+                skill_animation_sequence(skill_id, self.available_animations, self.skills_data))
 
         if enhanced:
             # 3 星释放只影响合卡与卡牌反馈；语音仍用该技能的 Cast 池随机一条

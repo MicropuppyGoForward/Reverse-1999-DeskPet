@@ -281,6 +281,25 @@ def test_crosstalk_helpers() -> None:
     assert persona.display_name(None, "zh", "fallback") == "fallback"
 
 
+def test_skill_animation_sequence() -> None:
+    import app_paths
+
+    app_paths.legacy_dirs = lambda: []
+    import main
+
+    anims = ["idle", "skill1", "skill2", "skill2_1", "skill2_2", "skill2_channel",
+             "unique", "unique_1", "unique_2"]
+    assert main.skill_animation_sequence("skill2", anims) == ["skill2", "skill2_1", "skill2_2"]
+    assert main.skill_animation_sequence("skill1", anims) == ["skill1"]
+    assert main.skill_animation_sequence("skill3", anims) == ["skill3"]
+    assert main.skill_animation_sequence("skill2", ["skill2_2", "skill2_1"]) == ["skill2_1", "skill2_2"]
+    explicit = [{"id": "skill2", "sequence": ["skill2_2", "skill2"]}]
+    assert main.skill_animation_sequence("skill2", anims, explicit) == ["skill2_2", "skill2"]
+    single = [{"id": "skill2", "sequence": ["skill2"]}]
+    assert main.skill_animation_sequence("skill2", anims, single) == ["skill2", "skill2_1", "skill2_2"]
+    assert "skill2_channel" not in main.skill_animation_sequence("skill2", anims)
+
+
 def test_pet_roster() -> None:
     import app_paths
 
@@ -350,6 +369,7 @@ def main() -> int:
     check("secretbox DPAPI roundtrip", test_secretbox)
     check("spider pure helpers", test_spider_pure_helpers)
     check("pet roster sanitizer", test_pet_roster)
+    check("skill animation sequence", test_skill_animation_sequence)
     check("app config normalization", test_app_config_normalization)
     check("cross-talk helpers", test_crosstalk_helpers)
 
