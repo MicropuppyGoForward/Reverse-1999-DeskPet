@@ -74,6 +74,8 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QMenu, QWidget, QVBoxL
 PORT = 8000
 SLEEP_THRESHOLD, LONG_PRESS_MS, IDLE_CHAT_INTERVAL, ACTION_INTERVAL, DEFAULT_CHAR = 120, 500, 45, 30, ""
 WINDOW_WIDTH, WINDOW_HEIGHT = 200, 320 # 👈 新增：默认大小兜底
+# 同屏角色总数上限（主宠 + 伙伴）：软渲染下每只都是一个 WebGL 上下文，防止内存溢出
+MAX_PETS = 3
 AI_API_KEY = ""
 
 # 自动走动积极性：{level: (最短间隔秒, 最长间隔秒, 每次触发概率)}
@@ -83,6 +85,8 @@ WALK_PRESETS = {
     "high": (12, 28, 0.80),
 }
 WALK_LEVELS = ("off", "low", "normal", "high")
+# 走动特效 id（与 index.html 的 GAIT_EFFECTS 注册表对应；新增特效时同步 panel 下拉与 i18n）
+WALK_EFFECTS = ("dust", "star")
 
 # 语音优先级：数值越大越优先。低优先级永远不会盖掉高优先级；同级可以互相覆盖。
 VOICE_PRIORITY = {
@@ -609,8 +613,9 @@ class ChatDialog(QDialog):
 
 # ================= 桌宠主窗口 =================
 class DesktopPet(QMainWindow):
-    def __init__(self):
+    def __init__(self, manager=None, initial_char=None):
         super().__init__()
+        self._manager = manager
         pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=512)
         self.sound_cache = {}
         self.subtitle_cache = {}
@@ -692,6 +697,9 @@ class DesktopPet(QMainWindow):
         self.walk_activity = self.app_config.get("walk_activity") or "normal"
         if self.walk_activity not in WALK_LEVELS:
             self.walk_activity = "normal"
+        self.walk_effect = self.app_config.get("walk_effect") or "dust"
+        if self.walk_effect not in WALK_EFFECTS:
+            self.walk_effect = "dust"
         self.walk_speed = 55
         self.is_walking = False
         self.walk_dir = 1
@@ -735,8 +743,12 @@ class DesktopPet(QMainWindow):
         # 👇 只创建一次悬浮窗
         self.skill_board = SkillBoardWindow(self)
 
-        self.scan_and_load_first_char()
-        self.setup_tray()
+        if initial_char:
+            self.load_character(initial_char)
+        else:
+            self.scan_and_load_first_char()
+        if self._manager is None:
+            self.setup_tray()
 
         # 🎯 重力物理系统
         self.velocity_y = -20
@@ -919,7 +931,7 @@ class DesktopPet(QMainWindow):
         self.chat_history.pop(self._character_key(), None)
         self.play_js("window.showSubtitle('刚才聊的…我先忘掉啦。', 3.0)")
     def quit_app(self):
-        """通知面板退出，随后自己也退出"""
+        """旧版单宠模式的整体退出：通知面板退出，随后自己也退出"""
         socket = QLocalSocket()
         socket.connectToServer("Reverse1999PetPanel_IPC")
         if socket.waitForConnected(1000):
@@ -1093,6 +1105,8 @@ class DesktopPet(QMainWindow):
         self.app_config = i18n.load_app_config(DATA_DIR)
         activity = self.app_config.get("walk_activity") or "normal"
         self.walk_activity = activity if activity in WALK_LEVELS else "normal"
+        effect = self.app_config.get("walk_effect") or "dust"
+        self.walk_effect = effect if effect in WALK_EFFECTS else "dust"
         self.walk_allowed = True
         walk_cfg = self.char_config.get("walk")
         if isinstance(walk_cfg, dict):
@@ -1698,6 +1712,9 @@ class DesktopPet(QMainWindow):
         if not self._in_udimo_mode and "giddy" in self.available_animations:
             self.play_js("window.playAction('giddy')")
         self.load_character(new_char, reload_page=False)
+        if self._manager is not None:
+            self._manager.save_roster()
+            self._manager.refresh_tray()
 
     def _sound_for(self, sound_name):
         """按当前语音语言取音频，缺了回退另一种语言。"""
@@ -1863,7 +1880,8 @@ class DesktopPet(QMainWindow):
         self.idle_seconds = 0
         self.action_cooldown = max(self.action_cooldown, 2.0)
         cadence = max(2.2, min(3.2, 1.8 + self.walk_speed / 120.0))
-        payload = {"direction": self.walk_dir, "speed": self.walk_speed, "cadence": cadence}
+        payload = {"direction": self.walk_dir, "speed": self.walk_speed,
+                   "cadence": cadence, "effect": self.walk_effect}
         self.play_js(f"if (window.startGait) window.startGait({json.dumps(payload)})")
         self.walk_timer.start()
         return True
@@ -2144,7 +2162,11 @@ class DesktopPet(QMainWindow):
         if hasattr(self, 'tray_icon') and self.tray_icon.isVisible():
             self.tray_icon.hide()
         event.accept()
-        QApplication.quit()
+        if self._manager is not None:
+            # 多角色：只移除这一只，由管理器决定是否整体退出
+            self._manager.on_pet_closed(self)
+        else:
+            QApplication.quit()
 
     def moveEvent(self, event):
         super().moveEvent(event)
@@ -2202,6 +2224,16 @@ class DesktopPet(QMainWindow):
                 self.move(event.globalPosition().toPoint() - self.drag_position)
             event.accept()
 
+    def _character_groups(self, char_root="characters"):
+        """按基础角色名给已安装皮肤分组（切换/添加伙伴菜单共用同一规则）。"""
+        groups = {}
+        if os.path.exists(char_root):
+            for d in sorted(d for d in os.listdir(char_root)
+                            if os.path.isdir(os.path.join(char_root, d))):
+                base = re.sub(r'(_\d+)?(_insight2)?$', '', d) or d
+                groups.setdefault(base, []).append(d)
+        return groups
+
     def contextMenuEvent(self, event):
         print("【UI】触发右键菜单")
         self.stop_walk("menu")
@@ -2211,35 +2243,50 @@ class DesktopPet(QMainWindow):
         menu.setStyleSheet(
             "QMenu { background-color: #333; color: white; border: 1px solid #555; } QMenu::item:selected { background-color: #555; } QMenu::separator { height: 1px; background: #555; margin: 5px 0; }")
 
+        groups = self._character_groups()
+
         # 1. 切换角色：同一角色的皮肤收进一个二级菜单
         switch_menu = menu.addMenu(i18n.t("menu_switch_char"))
-        char_root = "characters"
-        if os.path.exists(char_root):
-            dirs = sorted(d for d in os.listdir(char_root)
-                          if os.path.isdir(os.path.join(char_root, d)))
-            groups = {}
-            for d in dirs:
-                base = re.sub(r'(_\d+)?(_insight2)?$', '', d) or d
-                groups.setdefault(base, []).append(d)
-            for base in sorted(groups):
-                items = groups[base]
-                if len(items) == 1:
-                    name = items[0]
-                    action = QAction(name, self)
-                    if name == self.current_char:
-                        action.setCheckable(True)
-                        action.setChecked(True)
-                    action.triggered.connect(lambda checked, n=name: self.switch_character(n))
-                    switch_menu.addAction(action)
-                    continue
-                sub_menu = switch_menu.addMenu(base)
-                for name in items:
-                    action = QAction(name, self)
-                    if name == self.current_char:
-                        action.setCheckable(True)
-                        action.setChecked(True)
-                    action.triggered.connect(lambda checked, n=name: self.switch_character(n))
-                    sub_menu.addAction(action)
+        for base in sorted(groups):
+            items = groups[base]
+            if len(items) == 1:
+                name = items[0]
+                action = QAction(name, self)
+                if name == self.current_char:
+                    action.setCheckable(True)
+                    action.setChecked(True)
+                action.triggered.connect(lambda checked, n=name: self.switch_character(n))
+                switch_menu.addAction(action)
+                continue
+            sub_menu = switch_menu.addMenu(base)
+            for name in items:
+                action = QAction(name, self)
+                if name == self.current_char:
+                    action.setCheckable(True)
+                    action.setChecked(True)
+                action.triggered.connect(lambda checked, n=name: self.switch_character(n))
+                sub_menu.addAction(action)
+
+        # 1.5 多角色共存：添加伙伴（同样按角色分类）/ 关闭当前角色
+        if self._manager is not None:
+            add_menu = menu.addMenu(i18n.t("menu_add_pet"))
+            if not self._manager.can_add():
+                cap_act = add_menu.addAction(i18n.t("menu_add_pet_cap", max=MAX_PETS))
+                cap_act.setEnabled(False)
+            else:
+                for base in sorted(groups):
+                    items = groups[base]
+                    if len(items) == 1:
+                        name = items[0]
+                        act = QAction(name, self)
+                        act.triggered.connect(lambda checked, n=name: self._manager.add_companion(n))
+                        add_menu.addAction(act)
+                        continue
+                    sub_menu = add_menu.addMenu(base)
+                    for name in items:
+                        act = QAction(name, self)
+                        act.triggered.connect(lambda checked, n=name: self._manager.add_companion(n))
+                        sub_menu.addAction(act)
 
         menu.addSeparator()
 
@@ -2309,11 +2356,206 @@ class DesktopPet(QMainWindow):
         forget_action.triggered.connect(self.forget_ai_history)
         menu.addAction(forget_action)
 
-        exit_action = QAction(i18n.t("menu_quit"), self)
-        exit_action.triggered.connect(QApplication.quit)
-        menu.addAction(exit_action)
+        # 多宠模式：关闭小人固定放在最底部（只关这一只，真正退出由面板负责）；
+        # 旧版单宠模式保留下方的整体退出。
+        if self._manager is not None:
+            close_act = QAction(i18n.t("menu_close_pet"), self)
+            close_act.triggered.connect(self.close)
+            menu.addAction(close_act)
+        else:
+            exit_action = QAction(i18n.t("menu_quit"), self)
+            exit_action.triggered.connect(self.quit_app)
+            menu.addAction(exit_action)
 
         menu.exec(event.globalPos())
+
+
+def _sanitize_roster(entries, char_root="characters", limit=MAX_PETS - 1):
+    """过滤伙伴名单：只保留已安装且路径安全的角色目录，去重并限量。"""
+    result = []
+    if not isinstance(entries, list) or limit <= 0:
+        return result
+    for name in entries:
+        if not isinstance(name, str) or not name or os.path.basename(name) != name:
+            continue
+        if name in result:
+            continue
+        if not os.path.isdir(os.path.join(char_root, name)):
+            continue
+        if len(result) >= limit:
+            break
+        result.append(name)
+    return result
+
+
+# ================= 多角色管理 =================
+class PetManager:
+    """单进程内多窗口共存：共享 HTTP 服务器，伙伴名录持久化，托盘统一管理。"""
+
+    def __init__(self, app):
+        self.app = app
+        self.pets = []
+        self.tray_icon = None
+        self.tray_menu = None
+        self._tray_refresh_pending = False
+        self.roster_path = os.path.join(DATA_DIR, "pets_roster.json")
+
+    # ---- 生命周期 ----
+    def start(self):
+        self.create_pet()
+        for name in self._load_roster():
+            if not self.can_add():
+                break
+            self.create_pet(initial_char=name)
+        self.refresh_tray()
+
+    def can_add(self):
+        return len(self.pets) < MAX_PETS
+
+    def create_pet(self, initial_char=None):
+        if not self.can_add():
+            return None
+        pet = DesktopPet(manager=self, initial_char=initial_char)
+        self.pets.append(pet)
+        if len(self.pets) > 1:
+            self._cascade_position(pet)
+        pet.show()
+        return pet
+
+    def add_companion(self, char_name):
+        if not self.can_add():
+            return None
+        if not os.path.isdir(os.path.join("characters", char_name)):
+            return None
+        pet = self.create_pet(initial_char=char_name)
+        if pet is not None:
+            self.save_roster()
+            self.refresh_tray()
+        return pet
+
+    def on_pet_closed(self, pet):
+        if pet in self.pets:
+            self.pets.remove(pet)
+        pet.deleteLater()
+        self.save_roster()
+        # 面板才是真正的退出入口：关小人只把（可能隐藏的）面板呼出
+        self._notify_panel_show()
+        if not self.pets:
+            QApplication.quit()
+            return
+        self.refresh_tray()
+
+    def close_all(self):
+        for pet in list(self.pets):
+            pet.close()
+
+    def _notify_panel_show(self):
+        socket = QLocalSocket()
+        socket.connectToServer("Reverse1999PetPanel_IPC")
+        if socket.waitForConnected(1000):
+            socket.write(b"SHOW")
+            socket.flush()
+            socket.waitForBytesWritten(1000)
+            socket.disconnectFromServer()
+
+    # ---- 伙伴名录（userdata/pets_roster.json；第一只为主宠，不记录）----
+    def _load_roster(self):
+        try:
+            with open(self.roster_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            return []
+        entries = data.get("companions") if isinstance(data, dict) else data
+        return _sanitize_roster(entries)
+
+    def save_roster(self):
+        companions = [p.current_char for p in self.pets[1:] if p.current_char]
+        try:
+            os.makedirs(DATA_DIR, exist_ok=True)
+            with open(self.roster_path, "w", encoding="utf-8") as f:
+                json.dump({"companions": _sanitize_roster(companions)},
+                          f, ensure_ascii=False, indent=2)
+        except OSError as e:
+            print(f"⚠️ 保存伙伴名单失败: {e}")
+
+    # ---- 摆放与托盘 ----
+    def _cascade_position(self, pet):
+        anchor = self.pets[0]
+        n = len(self.pets) - 1
+        x = anchor.x() + 60 * n
+        y = max(anchor.y() - 40 * n, 0)
+        screen = QApplication.screenAt(anchor.frameGeometry().center()) or QApplication.primaryScreen()
+        if screen:
+            geo = screen.availableGeometry()
+            x = min(max(x, geo.left()), max(geo.left(), geo.right() - pet.width()))
+            y = min(max(y, geo.top()), max(geo.top(), geo.bottom() - pet.height()))
+        pet.move(x, y)
+
+    def refresh_tray(self):
+        # 延迟重建：可能正从托盘菜单的动作回调进来，不能当场销毁正在使用的 QMenu
+        if self._tray_refresh_pending:
+            return
+        self._tray_refresh_pending = True
+        QTimer.singleShot(0, self._refresh_tray_now)
+
+    def _refresh_tray_now(self):
+        self._tray_refresh_pending = False
+        if not QSystemTrayIcon.isSystemTrayAvailable():
+            return
+        if self.tray_icon is None:
+            self.tray_icon = QSystemTrayIcon()
+            self.tray_icon.activated.connect(self._on_tray_activated)
+        icon = None
+        if self.pets:
+            headicon = os.path.join("characters", self.pets[0].current_char, "headicon.webp")
+            if os.path.exists(headicon):
+                icon = QIcon(headicon)
+        if icon is None:
+            icon = QApplication.instance().style().standardIcon(QStyle.SP_ComputerIcon)
+        self.tray_icon.setIcon(icon)
+        names = "、".join(p.current_char for p in self.pets if p.current_char)
+        self.tray_icon.setToolTip(i18n.t("tray_tooltip", name=names))
+        # 托盘不接管菜单所有权：必须保留 Python 引用，防止被 GC 后悬空
+        self.tray_menu = self._build_tray_menu()
+        self.tray_icon.setContextMenu(self.tray_menu)
+        self.tray_icon.show()
+
+    def _build_tray_menu(self):
+        menu = QMenu()
+        menu.setStyleSheet(
+            "QMenu { background-color: #333; color: white; border: 1px solid #555; } QMenu::item:selected { background-color: #555; } QMenu::separator { height: 1px; background: #555; margin: 5px 0; }")
+        act_panel = QAction(i18n.t("menu_open_panel"), menu)
+        act_panel.triggered.connect(self._show_panel)
+        menu.addAction(act_panel)
+        menu.addSeparator()
+        for i, pet in enumerate(self.pets):
+            name = pet.current_char or f"#{i + 1}"
+            act = QAction(name, menu)
+            act.setCheckable(True)
+            act.setChecked(pet.isVisible())
+            act.triggered.connect(lambda checked, p=pet: self._set_pet_visible(p, checked))
+            menu.addAction(act)
+        menu.addSeparator()
+        close_act = QAction(i18n.t("menu_close_all"), menu)
+        close_act.triggered.connect(self.close_all)
+        menu.addAction(close_act)
+        return menu
+
+    def _show_panel(self):
+        if self.pets:
+            self.pets[0].show_panel()
+
+    def _set_pet_visible(self, pet, visible):
+        if pet.isVisible() != bool(visible):
+            pet.setVisible(bool(visible))
+            self.refresh_tray()
+
+    def _on_tray_activated(self, reason):
+        if reason == QSystemTrayIcon.DoubleClick:
+            any_visible = any(p.isVisible() for p in self.pets)
+            for p in self.pets:
+                p.setVisible(not any_visible)
+            self.refresh_tray()
 
 
 def start_pet():
@@ -2323,8 +2565,10 @@ def start_pet():
     server_thread.start()
 
     app = QApplication(sys.argv)
-    pet = DesktopPet()
-    pet.show()
+    # 多角色同屏：最后一个窗口关闭时由 PetManager 决定是否退出
+    app.setQuitOnLastWindowClosed(False)
+    manager = PetManager(app)
+    manager.start()
     app.exec()
 
 if __name__ == '__main__':

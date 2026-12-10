@@ -6,7 +6,7 @@ import time
 import requests
 import urllib3
 import shutil
-from urllib.parse import quote
+from urllib.parse import quote, unquote, urljoin, urlsplit
 from concurrent.futures import ThreadPoolExecutor
 
 import persona
@@ -21,8 +21,12 @@ def get_base_dir():
         return os.path.dirname(os.path.abspath(__file__))
 
 BASE_DIR = get_base_dir()
-# 屏蔽 Chromium 报错
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+# 默认校验 TLS；仅显式设置 REVERSE1999_SPIDER_INSECURE=1 时才关闭（自签代理调试）
+VERIFY_TLS = os.environ.get("REVERSE1999_SPIDER_INSECURE", "").strip().lower() not in (
+    "1", "true", "yes", "on",
+)
+if not VERIFY_TLS:
+    urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 # ================= 配置区 =================
 # 首次启动（打包后尤其）可能还没有 setting.txt：不能因为读配置失败就崩掉整个进程
@@ -47,17 +51,174 @@ HEADERS = {
     "Referer": "https://uttu.merui.net/"
 }
 
+_WINDOWS_RESERVED_NAMES = (
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
+def _is_windows_reserved(name):
+    stem = str(name or "").split(".", 1)[0].strip().lower()
+    return stem in _WINDOWS_RESERVED_NAMES
+
+
+def _safe_https_url(url, base="https://uttu.merui.net/"):
+    """只允许 merui 域名的 https 地址，挡住 HTML 注入的任意下载目标。"""
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    try:
+        parts = urlsplit(urljoin(base, text))
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return ""
+    if parts.scheme != "https" or port not in (None, 443):
+        return ""
+    if parts.username or parts.password:
+        return ""
+    if host != "merui.net" and not host.endswith(".merui.net"):
+        return ""
+    return parts.geturl()
+
+
+def _safe_profile_slug(value):
+    """校验 UTTU slug；返回 (url_slug, dir_slug) 或 ("", "")。"""
+    text = str(value or "").strip().replace(" ", "_")
+    text = text.replace("\u2019", "").replace("'", "").strip("/")
+    if not text or text in (".", "..") or len(text) > 128:
+        return "", ""
+    if re.search(r'[\\/:*?"<>|\x00-\x1f%#?]', text):
+        return "", ""
+    dir_slug = text.replace(".", "_")
+    if not dir_slug or _is_windows_reserved(dir_slug):
+        return "", ""
+    return text, dir_slug
+
+
+def _safe_asset_id(value):
+    text = str(value or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", text):
+        return ""
+    if _is_windows_reserved(text):
+        return ""
+    return text
+
+
+def _safe_rel_path(value):
+    """校验远程相对路径：拒绝 ..、反斜杠、空段和 Windows 非法字符。"""
+    text = unquote(str(value or "").strip()).lstrip("/")
+    if not text or len(text) > 512 or "\\" in text:
+        return ""
+    parts = text.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return ""
+    if any(re.search(r'[\x00-\x1f<>:"|?*]', part) for part in parts):
+        return ""
+    return text
+
+
+def _safe_file_name(value):
+    text = unquote(str(value or "").strip())
+    if not text or text in (".", "..") or len(text) > 200:
+        return ""
+    if text != os.path.basename(text) or text.rstrip(" .") != text:
+        return ""
+    if re.search(r'[\\/:*?"<>|\x00-\x1f]', text):
+        return ""
+    if _is_windows_reserved(text):
+        return ""
+    return text
+
+
+def _is_under_characters(path):
+    try:
+        root = os.path.realpath(os.path.join(BASE_DIR, "characters"))
+        real = os.path.realpath(path)
+        common = os.path.commonpath([root, real])
+    except (OSError, ValueError):
+        return False
+    norm_root = os.path.normcase(root)
+    return os.path.normcase(common) == norm_root and os.path.normcase(real) != norm_root
+
+
+def _udimo_atlas_ok(uid, session=None):
+    """探测某个衣装 id 是否存在对应的尤提姆（udimo）模型。"""
+    uid = _safe_asset_id(uid)
+    if not uid:
+        return False
+    url = _safe_https_url(f"https://model.merui.net/udimo/{uid}/{uid}.atlas")
+    if not url:
+        return False
+    getter = session.get if session is not None else requests.get
+    try:
+        resp = getter(url, headers=HEADERS, timeout=(5, 20), verify=VERIFY_TLS, stream=True)
+    except Exception:
+        return False
+    try:
+        if resp.status_code != 200:
+            return False
+        text = resp.raw.read(4096, decode_content=True).decode('utf-8', 'ignore')
+        return _atlas_ok(text)
+    except Exception:
+        return False
+    finally:
+        resp.close()
+
+
+def _udimo_missing(folder, uid):
+    """返回尤提姆模型缺失或为空的文件后缀列表。"""
+    uid = _safe_asset_id(uid)
+    if not uid:
+        return ['skel', 'atlas', 'webp']
+    missing = []
+    for ext in ('skel', 'atlas', 'webp'):
+        path = os.path.join(folder, 'udimo', f"{uid}.{ext}")
+        if not os.path.exists(path) or os.path.getsize(path) == 0:
+            missing.append(ext)
+    return missing
+
+
+def _download_udimo(uid, folder, force=False, log=None):
+    """下载尤提姆模型到 <皮肤目录>/udimo/；返回是否完整。"""
+    uid = _safe_asset_id(uid)
+    if not uid:
+        return False
+    base_url = f"https://model.merui.net/udimo/{uid}/{uid}"
+    dest_dir = os.path.join(folder, 'udimo')
+    for ext in ('skel', 'atlas', 'webp'):
+        dest = os.path.join(dest_dir, f"{uid}.{ext}")
+        if not force and os.path.exists(dest) and os.path.getsize(dest) > 0:
+            continue
+        if not download_file(f"{base_url}.{ext}", dest, retries=3):
+            _say(log, f"[INSTALL]   ⚠️ 尤提姆下载失败：{uid}.{ext}")
+    return not _udimo_missing(folder, uid)
+
+
+def _voice_url(lang, path):
+    if lang not in ("zh", "en"):
+        return ""
+    safe_path = _safe_rel_path(path)
+    if not safe_path:
+        return ""
+    return f"https://voice.merui.net/{lang}/{quote(safe_path, safe='/')}.ogg"
+
+
 def download_file(url, save_path, retries=1, overwrite=False):
     """下载文件；overwrite=True 时强制覆盖旧文件（用于语言迁移）。
 
     先写 .part 临时文件，确认非空后再替换，避免中断留下 0 字节的“假文件”。
     """
+    url = _safe_https_url(url)
+    if not url or not _is_under_characters(save_path):
+        return False
     if not overwrite and os.path.exists(save_path) and os.path.getsize(save_path) > 0:
         return True
     tmp_path = save_path + '.part'
     for _attempt in range(max(1, int(retries))):
         try:
-            response = requests.get(url, stream=True, timeout=10, headers=HEADERS, verify=False)
+            response = requests.get(url, stream=True, timeout=10, headers=HEADERS, verify=VERIFY_TLS)
             response.raise_for_status()
             os.makedirs(os.path.dirname(save_path), exist_ok=True)
             with open(tmp_path, 'wb') as f:
@@ -106,10 +267,14 @@ def _attr(text, name):
 
 def http_get(url, timeout=(5, 40), retries=3, log=None):
     """带重试的 GET，返回文本或 None。"""
+    url = _safe_https_url(url)
+    if not url:
+        _say(log, "[LORE] 拒绝非 merui https 请求")
+        return None
     last_error = ''
     for attempt in range(retries):
         try:
-            resp = requests.get(url, headers=HEADERS, timeout=timeout, verify=False)
+            resp = requests.get(url, headers=HEADERS, timeout=timeout, verify=VERIFY_TLS)
             if resp.status_code == 200 and resp.text:
                 return resp.text
             last_error = f"请求返回 {resp.status_code}"
@@ -188,6 +353,7 @@ def parse_garments(html):
             gid = str(int(item.get('id')))
         except Exception:
             gid = str(item.get('id') or '')
+        gid = _safe_asset_id(gid)
         if not gid:
             continue
         name = item.get('name') or {}
@@ -357,7 +523,7 @@ def parse_voice_panels(html):
         for r_index, r_start in enumerate(row_starts):
             r_end = row_starts[r_index + 1] if r_index + 1 < len(row_starts) else min(len(chunk), r_start + 4000)
             row = chunk[r_start:r_end]
-            audio = _attr(row, 'data-audio-path')
+            audio = _safe_rel_path(_attr(row, 'data-audio-path'))
             zh = _attr(row, 'data-zh')
             en = _attr(row, 'data-en')
             if not audio or not (zh or en):
@@ -401,7 +567,7 @@ def parse_voice_garment_names(html):
 
 def _garment_folder(slug, garment):
     """决定皮肤目录名：默认 -> slug，洞悉 -> slug_insight2，其余 -> slug_<id>。"""
-    gid = str(garment.get('id') or '')
+    gid = _safe_asset_id(garment.get('id'))
     category = (garment.get('category') or '').lower()
     if category == 'insight' or gid.endswith('02'):
         return f"{slug}_insight2"
@@ -458,16 +624,20 @@ def _collect_voice_lines(char_root, base_dir_name, profile_url, log=None):
     panels = parse_voice_panels(html) if html else {}
     for rows in panels.values():
         for row in rows:
-            path = row.get('audio_path') or ''
-            filename = path.split('/')[-1] + '.ogg'
+            path = _safe_rel_path(row.get('audio_path') or '')
+            if not path:
+                continue
+            filename = _safe_file_name(path.rsplit('/', 1)[-1] + '.ogg')
+            if not filename:
+                continue
             lines.append({
                 'category': row.get('category') or 'default',
                 'title': row.get('title') or '',
                 'file': filename,
                 'zh': row.get('zh') or '',
                 'en': row.get('en') or '',
-                'url': f"https://voice.merui.net/zh/{path}.ogg" if path else '',
-                'url_en': f"https://voice.merui.net/en/{path}.ogg" if path else '',
+                'url': _voice_url('zh', path),
+                'url_en': _voice_url('en', path),
             })
     if lines:
         return lines
@@ -486,8 +656,11 @@ def _collect_voice_lines(char_root, base_dir_name, profile_url, log=None):
                     en = ''
                 if not zh and not en:
                     continue
-                category = re.split(r'[_.]', str(fname))[0] or 'default'
-                lines.append({'category': category, 'title': '', 'file': str(fname),
+                safe_name = _safe_file_name(fname)
+                if not safe_name:
+                    continue
+                category = re.split(r'[_.]', safe_name)[0] or 'default'
+                lines.append({'category': category, 'title': '', 'file': safe_name,
                               'zh': zh, 'en': en, 'url': '', 'url_en': ''})
         except Exception as e:
             _say(log, f"[LORE] 读取 subtitles.json 失败: {e}")
@@ -584,7 +757,7 @@ def fetch_character_list(log=None):
         locale = entry.get("LocaleName") or {}
         name_en = str(locale.get("en") or name or "")
         name_zh = str(locale.get("zh") or name_en or "")
-        slug = slug_from_name(name)
+        slug, _dir_slug = _safe_profile_slug(slug_from_name(name))
         if not slug:
             continue
         items.append({
@@ -654,7 +827,7 @@ def parse_anecdote_page(html):
 def fetch_anecdote(base_slug, log=None):
     """抓取角色轶事（中文页 + 英文页），返回 [{...}]；没有则返回 []。"""
     slug = (base_slug or "").strip()
-    if not slug:
+    if not re.fullmatch(r"[a-z0-9_-]{1,128}", slug):
         return []
     index = fetch_anecdote_index(log=log)
     if slug not in index:
@@ -720,12 +893,10 @@ def fetch_lore(target=None, force=False, log=None, should_stop=None):
 
     match = re.search(r'/profiles/([^/?#]+)', target)
     raw_slug = match.group(1) if match else target.strip('/').split('/')[-1]
-    raw_slug = raw_slug.strip().replace(' ', '_')
+    raw_slug, dir_slug = _safe_profile_slug(raw_slug)
     if not raw_slug:
-        _say(log, "[LORE] ❌ 无法识别角色 slug")
+        _say(log, "[LORE] ❌ 非法或无法识别角色 slug")
         return False
-
-    dir_slug = raw_slug.replace('.', '_')
     quoted = quote(raw_slug, safe='')
     char_root = os.path.join(BASE_DIR, 'characters')
     base_dir_name = _find_base_dir(char_root, dir_slug)
@@ -880,19 +1051,23 @@ def _download_voice_panel(rows, folder, langs=("zh", "en"), force=False, log=Non
     - subtitles 为 {filename: {"zh": ..., "en": ...}}；
     - 某语言 404 时跳过，不影响其它语言。
     """
+    langs = tuple(lang for lang in langs if lang in ("zh", "en")) or ("zh", "en")
     action_sounds, idle_chats, subtitles = {}, {}, {}
     counters = {}
     for row in rows:
-        path = row.get('audio_path') or ''
+        path = _safe_rel_path(row.get('audio_path') or '')
         if not path:
             continue
-        category = row.get('category') or 'default'
+        category = re.sub(r'[^a-z0-9]+', '_', str(row.get('category') or 'default').lower()).strip('_') or 'default'
         counters[category] = counters.get(category, 0) + 1
         filename = f"{category}_{counters[category]}.ogg"
         got = {}
         missing_langs = []
         for lang in langs:
-            url = f"https://voice.merui.net/{lang}/{path}.ogg"
+            url = _voice_url(lang, path)
+            if not url:
+                missing_langs.append(lang)
+                continue
             dest = os.path.join(folder, 'sounds', lang, filename)
             if download_file(url, dest, overwrite=force, retries=2):
                 got[lang] = True
@@ -902,7 +1077,10 @@ def _download_voice_panel(rows, folder, langs=("zh", "en"), force=False, log=Non
             # 第二遍：换更长超时再试一次，网络抖动时经常能成功
             still_missing = []
             for lang in missing_langs:
-                url = f"https://voice.merui.net/{lang}/{path}.ogg"
+                url = _voice_url(lang, path)
+                if not url:
+                    still_missing.append(lang)
+                    continue
                 dest = os.path.join(folder, 'sounds', lang, filename)
                 if download_file(url, dest, overwrite=True, retries=3):
                     got[lang] = True
@@ -956,12 +1134,16 @@ def _merge_subtitles(default_folder, skin_folder, filenames):
 def _copy_idle_from_default(default_folder, skin_folder, skin_idle,
                             langs=("zh", "en"), log=None):
     """皮肤缺少日常台词时，用默认皮肤的语音补齐，返回复制过的文件名。"""
+    langs = tuple(lang for lang in langs if lang in ("zh", "en")) or ("zh", "en")
     default_subs = _load_json(os.path.join(default_folder, 'subtitles.json'), {})
     copied = []
 
     wanted = [c for c in ('default', 'morning', 'night') if not skin_idle.get(c)]
     used = set()
     def _copy_lang_file(fname):
+        fname = _safe_file_name(fname)
+        if not fname:
+            return False
         copied_one = False
         for lang in langs:
             src = os.path.join(default_folder, 'sounds', lang, fname)
@@ -980,7 +1162,9 @@ def _copy_idle_from_default(default_folder, skin_folder, skin_idle,
     # 先逐文件补齐缺失语言（皮肤自己已有该类别，但某语言缺文件）
     for _category, files in skin_idle.items():
         for fname in files or []:
-            _copy_lang_file(fname)
+            fname = _safe_file_name(fname)
+            if fname:
+                _copy_lang_file(fname)
 
     for category in wanted:
         if category == 'default':
@@ -989,7 +1173,8 @@ def _copy_idle_from_default(default_folder, skin_folder, skin_idle,
         else:
             candidates = [f for f in sorted(default_subs) if f.startswith(category + '_')]
         for fname in candidates:
-            if fname in used:
+            fname = _safe_file_name(fname)
+            if not fname or fname in used:
                 continue
             ok = _copy_lang_file(fname)
             if not ok:
@@ -1010,6 +1195,9 @@ def _copy_idle_from_default(default_folder, skin_folder, skin_idle,
             extra = [f for f in sorted(default_subs)
                      if f.startswith('default_') and f not in used][:2]
             for fname in extra:
+                fname = _safe_file_name(fname)
+                if not fname:
+                    continue
                 did = False
                 for lang in langs:
                     src = os.path.join(default_folder, 'sounds', lang, fname)
@@ -1033,9 +1221,15 @@ def _share_default_audio(default_folder, skin_folder, skin_cfg, default_cfg,
     - 皮肤闲聊条目比默认少 → 补到默认的数量；
     - 已存在但某语言缺失/0 字节的文件也会顺手修复。
     """
+    langs = tuple(lang for lang in langs if lang in ("zh", "en")) or ("zh", "en")
     copied = []
+    ensured = set()
 
     def copy_file(fname):
+        fname = _safe_file_name(fname)
+        if not fname:
+            return False
+        ensured.add(fname)
         did = False
         for lang in langs:
             src = os.path.join(default_folder, 'sounds', lang, fname)
@@ -1057,9 +1251,14 @@ def _share_default_audio(default_folder, skin_folder, skin_cfg, default_cfg,
         have = skin_actions.get(category) or []
         if have:
             for fname in have:
-                copy_file(fname)
+                fname = _safe_file_name(fname)
+                if fname:
+                    copy_file(fname)
             continue
         for fname in files:
+            fname = _safe_file_name(fname)
+            if not fname:
+                continue
             copy_file(fname)
             skin_actions.setdefault(category, []).append(fname)
 
@@ -1069,24 +1268,33 @@ def _share_default_audio(default_folder, skin_folder, skin_cfg, default_cfg,
         have = skin_idle.get(category) or []
         if len(have) >= len(files):
             for fname in have:
-                copy_file(fname)
+                fname = _safe_file_name(fname)
+                if fname:
+                    copy_file(fname)
             continue
         for fname in files:
+            fname = _safe_file_name(fname)
+            if not fname:
+                continue
             if fname in have:
                 copy_file(fname)
                 continue
             copy_file(fname)
             skin_idle.setdefault(category, []).append(fname)
 
+    if ensured:
+        # 音频可能早已存在（本次未复制），字幕仍可能缺失，统一补一遍
+        _merge_subtitles(default_folder, skin_folder, sorted(ensured))
     if copied:
-        _merge_subtitles(default_folder, skin_folder, copied)
         _say(log, f"[VOICE] {os.path.basename(skin_folder)} 共享默认语音：{len(copied)} 个文件")
     return copied
 
 
 def _chibi_id_candidates(gid):
     """衣装 id 与模型 id 不完全一致时的候选列表（沿用旧 Playwright 脚本的猜法）。"""
-    gid = str(gid or '')
+    gid = _safe_asset_id(gid)
+    if not gid:
+        return []
     candidates = [gid]
     if len(gid) == 6:
         if gid.startswith('3025'):
@@ -1107,11 +1315,16 @@ def _atlas_ok(text):
 
 def _resolve_chibi_id(gid, log=None):
     """探测真实 chibi 模型 id：先试衣装 id，再按旧脚本规则猜 500/300/501 前缀。"""
+    gid = _safe_asset_id(gid)
+    if not gid:
+        return ""
     session = requests.Session()
     for cid in _chibi_id_candidates(gid):
-        url = f"https://model.merui.net/chibi/{cid}/{cid}.atlas"
+        url = _safe_https_url(f"https://model.merui.net/chibi/{cid}/{cid}.atlas")
+        if not url:
+            continue
         try:
-            resp = session.get(url, headers=HEADERS, timeout=(5, 20), verify=False, stream=True)
+            resp = session.get(url, headers=HEADERS, timeout=(5, 20), verify=VERIFY_TLS, stream=True)
             if resp.status_code != 200:
                 resp.close()
                 continue
@@ -1129,6 +1342,9 @@ def _resolve_chibi_id(gid, log=None):
 
 def _model_missing(folder, gid):
     """返回缺失或为空的模型文件后缀列表。"""
+    gid = _safe_asset_id(gid)
+    if not gid:
+        return ['skel', 'atlas', 'webp']
     missing = []
     for ext in ('skel', 'atlas', 'webp'):
         path = os.path.join(folder, f"{gid}.{ext}")
@@ -1160,11 +1376,10 @@ def install_character(target=None, force=False, skip_voice=False, voice_langs=("
 
     match = re.search(r'/profiles/([^/?#]+)', target)
     raw_slug = match.group(1) if match else target.strip('/').split('/')[-1]
-    raw_slug = raw_slug.strip().replace(' ', '_')
+    raw_slug, slug = _safe_profile_slug(raw_slug)
     if not raw_slug:
-        _say(log, "[INSTALL] ❌ 无法识别角色 slug")
+        _say(log, "[INSTALL] ❌ 非法或无法识别角色 slug")
         return False
-    slug = raw_slug.replace('.', '_')
     quoted = quote(raw_slug, safe='')
     char_root = os.path.join(BASE_DIR, 'characters')
     profile_url = f"https://uttu.merui.net/profiles/{quoted}/"
@@ -1210,15 +1425,19 @@ def install_character(target=None, force=False, skip_voice=False, voice_langs=("
     # 皮肤目录：已存在也检查模型文件，缺失/为空则补全
     folders = []
     for garment in garments:
+        gid = _safe_asset_id(garment.get('id'))
+        if not gid:
+            _say(log, f"[INSTALL] ⚠️ 跳过非法衣装 id：{garment.get('id')!r}")
+            continue
+        garment['id'] = gid
         folder_name = _garment_folder(slug, garment)
         folder = os.path.join(char_root, folder_name)
-        gid = str(garment['id'])
         existed = os.path.isdir(folder)
         known_id = ''
         if existed:
             try:
                 with open(os.path.join(folder, 'config.json'), 'r', encoding='utf-8') as f:
-                    known_id = str(json.load(f).get('model_id') or '')
+                    known_id = _safe_asset_id(json.load(f).get('model_id'))
             except Exception:
                 known_id = ''
         if known_id:
@@ -1228,7 +1447,7 @@ def install_character(target=None, force=False, skip_voice=False, voice_langs=("
             missing = _model_missing(folder, gid) if existed else ['skel', 'atlas', 'webp']
             real_id = gid
             if force or not existed or missing:
-                real_id = _resolve_chibi_id(gid, log=log)
+                real_id = _resolve_chibi_id(gid, log=log) or gid
                 missing = _model_missing(folder, real_id) if existed else ['skel', 'atlas', 'webp']
         garment['model_id'] = real_id
         # 旧 id 猜错时可能留下同名孤儿模型文件，清掉以免 main 随机选中
@@ -1249,12 +1468,16 @@ def install_character(target=None, force=False, skip_voice=False, voice_langs=("
         os.makedirs(os.path.join(folder, 'icons'), exist_ok=True)
         folders.append((garment, folder, need_model))
 
+    if not folders:
+        _say(log, "[INSTALL] ❌ 没有可用的衣装 id")
+        return False
+
     # 模型文件 + 头像
     broken = []
     for index, (garment, folder, need_model) in enumerate(folders):
         if not need_model:
             continue
-        gid = garment.get('model_id') or garment['id']
+        gid = _safe_asset_id(garment.get('model_id')) or garment['id']
         base_url = f"https://model.merui.net/chibi/{gid}/{gid}"
         if should_stop is not None and should_stop():
             _say(log, "[INSTALL] ⏹ 已取消")
@@ -1279,6 +1502,48 @@ def install_character(target=None, force=False, skip_voice=False, voice_langs=("
             _say(log, f"[INSTALL] ❌ {os.path.basename(folder)} 模型仍不完整：缺 {', '.join(still_missing)}")
 
     _report(0.62, "模型下载完成" if not broken else "部分模型失败")
+
+    # 尤提姆：id 与衣装同号；没有专属尤提姆的皮肤回退到默认皮肤的尤提姆
+    udimo_by_folder = {}
+    probe_session = requests.Session()
+    try:
+        default_gid = ""
+        for garment, _folder, _need in folders:
+            if garment.get("category") == "default":
+                default_gid = _safe_asset_id(garment.get("id"))
+                break
+        if not default_gid:
+            default_gid = _safe_asset_id(folders[0][0].get("id"))
+        default_udimo = default_gid if default_gid and _udimo_atlas_ok(default_gid, probe_session) else ""
+        _report(0.63, "匹配尤提姆")
+        for garment, folder, _need in folders:
+            if should_stop is not None and should_stop():
+                _say(log, "[INSTALL] ⏹ 已取消")
+                return False
+            gid = _safe_asset_id(garment.get("id"))
+            uid = ""
+            if gid and _udimo_atlas_ok(gid, probe_session):
+                uid = gid
+            elif default_udimo:
+                uid = default_udimo
+            if not uid:
+                _say(log, f"[INSTALL] 🐾 {os.path.basename(folder)} 没有可用尤提姆")
+                udimo_by_folder[folder] = ""
+                continue
+            missing = _udimo_missing(folder, uid)
+            if force or missing:
+                if missing and os.path.isdir(folder):
+                    _say(log, f"[INSTALL] 🔧 补充尤提姆 {uid}（{os.path.basename(folder)} 缺 {', '.join(missing)}）")
+                _download_udimo(uid, folder, force=force, log=log)
+            if _udimo_missing(folder, uid):
+                _say(log, f"[INSTALL] ⚠️ {os.path.basename(folder)} 的尤提姆 {uid} 不完整，已禁用")
+                uid = ""
+            else:
+                suffix = "" if uid == gid else "（默认皮肤）"
+                _say(log, f"[INSTALL] 🐾 尤提姆 {uid}{suffix} → {os.path.basename(folder)}")
+            udimo_by_folder[folder] = uid
+    finally:
+        probe_session.close()
 
     # 技能图标：先下到默认皮肤，再复制给其他皮肤
     base_folder = folders[0][1]
@@ -1351,6 +1616,12 @@ def install_character(target=None, force=False, skip_voice=False, voice_langs=("
         config['base'] = slug
         config['model_id'] = garment.get('model_id') or garment['id']
         config['skills'] = skills or config.get('skills') or []
+        uid = udimo_by_folder.get(folder, "")
+        config['udimo'] = ({
+            'id': uid,
+            'skel': f"udimo/{uid}.skel",
+            'atlas': f"udimo/{uid}.atlas",
+        } if uid else None)
 
         _report(0.68 + 0.26 * index / max(len(folders), 1), f"处理语音 {os.path.basename(folder)}")
         rows = voice_by_folder.get(folder)
@@ -1413,6 +1684,101 @@ def install_character(target=None, force=False, skip_voice=False, voice_langs=("
     return True
 
 
+def supplement_udimo(base_name, force=False, log=None, should_stop=None):
+    """为已安装角色（含全部皮肤目录）补齐尤提姆模型并更新 config.udimo。
+
+    配对规则与安装一致：皮肤有专属尤提姆则用之，否则回退默认皮肤的尤提姆。
+    只写入已验证完整的条目；网络探测失败时保留现有配置。
+    """
+    base = (base_name or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", base):
+        _say(log, "[UDIMO] ❌ 角色目录名不合法")
+        return False
+    char_root = os.path.join(BASE_DIR, "characters")
+    if not os.path.isdir(char_root):
+        _say(log, "[UDIMO] ❌ characters 目录不存在")
+        return False
+
+    folders = []
+    for name in sorted(os.listdir(char_root)):
+        folder = os.path.join(char_root, name)
+        cfg_path = os.path.join(folder, "config.json")
+        if not os.path.isdir(folder) or not os.path.isfile(cfg_path):
+            continue
+        cfg = _load_json(cfg_path, {})
+        if isinstance(cfg, dict) and (cfg.get("base") or name) == base:
+            folders.append((folder, cfg))
+    if not folders:
+        _say(log, f"[UDIMO] ❌ 没有找到 {base} 的已安装角色")
+        return False
+
+    default_folder = os.path.join(char_root, base)
+    default_cfg = next((cfg for folder, cfg in folders if folder == default_folder),
+                       folders[0][1])
+    default_uid = _safe_asset_id(default_cfg.get("model_id"))
+    _say(log, f"[UDIMO] 🐾 检查 {base} 的 {len(folders)} 个皮肤目录……")
+
+    probe_cache = {}
+
+    def probe(uid):
+        if not uid:
+            return False
+        if uid not in probe_cache:
+            probe_cache[uid] = _udimo_atlas_ok(uid)
+        return probe_cache[uid]
+
+    updated = already = skipped = 0
+    for folder, cfg in folders:
+        if should_stop is not None and should_stop():
+            _say(log, "[UDIMO] ⏹ 已取消")
+            return False
+        folder_name = os.path.basename(folder)
+        cur = cfg.get("udimo")
+        cur_uid = _safe_asset_id(cur.get("id")) if isinstance(cur, dict) else ""
+        cur_ok = bool(cur_uid) and not _udimo_missing(folder, cur_uid)
+        if cur_ok and not force:
+            _say(log, f"[UDIMO] ✓ {folder_name} 已有尤提姆 {cur_uid}")
+            already += 1
+            continue
+        own_uid = _safe_asset_id(cfg.get("model_id"))
+        target = ""
+        if probe(own_uid):
+            target = own_uid
+        elif probe(default_uid):
+            target = default_uid
+        if not target:
+            if cur_ok:
+                _say(log, f"[UDIMO] ✓ {folder_name} 保留现有尤提姆 {cur_uid}（探测失败）")
+                already += 1
+            else:
+                _say(log, f"[UDIMO] ⚠️ {folder_name} 没有可用尤提姆")
+                skipped += 1
+            continue
+        suffix = "" if target == own_uid else "（默认皮肤）"
+        _say(log, f"[UDIMO] 🐾 下载尤提姆 {target}{suffix} → {folder_name}")
+        _download_udimo(target, folder, force=force, log=log)
+        if _udimo_missing(folder, target):
+            _say(log, f"[UDIMO] ⚠️ {folder_name} 的尤提姆 {target} 不完整，已跳过")
+            skipped += 1
+            continue
+        cfg["udimo"] = {
+            "id": target,
+            "skel": f"udimo/{target}.skel",
+            "atlas": f"udimo/{target}.atlas",
+        }
+        try:
+            with open(os.path.join(folder, "config.json"), "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=4)
+        except Exception as e:
+            _say(log, f"[UDIMO] ⚠️ 写入 {folder_name}/config.json 失败：{e}")
+            skipped += 1
+            continue
+        updated += 1
+
+    _say(log, f"[UDIMO] 完成：新增/更新 {updated} 个，已存在 {already} 个，跳过 {skipped} 个")
+    return (updated + already) > 0
+
+
 
 
 def sync_voices(target=None, force=False, langs=("zh", "en"), log=None, should_stop=None):
@@ -1423,11 +1789,10 @@ def sync_voices(target=None, force=False, langs=("zh", "en"), log=None, should_s
         return False
     match = re.search(r'/profiles/([^/?#]+)', target)
     raw_slug = match.group(1) if match else target.strip('/').split('/')[-1]
-    raw_slug = raw_slug.strip().replace(' ', '_')
+    raw_slug, dir_slug = _safe_profile_slug(raw_slug)
     if not raw_slug:
-        _say(log, "[VOICE] ❌ 无法识别角色 slug")
+        _say(log, "[VOICE] ❌ 非法或无法识别角色 slug")
         return False
-    dir_slug = raw_slug.replace('.', '_')
     quoted = quote(raw_slug, safe='')
     char_root = os.path.join(BASE_DIR, 'characters')
     base_dir_name = _find_base_dir(char_root, dir_slug)

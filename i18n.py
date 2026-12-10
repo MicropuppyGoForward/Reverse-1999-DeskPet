@@ -21,9 +21,12 @@ APP_DEFAULTS = {
     "oobe_version": 0,
     "oobe_completed_at": "",
     "walk_activity": "normal",
+    "walk_effect": "dust",
 }
 
 WALK_LEVELS = ("off", "low", "normal", "high")
+# 走动特效（index.html 注册表 GAIT_EFFECTS 的内置 id）；新增特效时三处同步：这里、index.html、面板下拉
+WALK_EFFECTS = ("dust", "star")
 
 UI_LANGS = ("zh", "en")
 VOICE_LANGS = ("zh", "en")
@@ -59,6 +62,10 @@ _STRINGS = {
         "menu_quit": "❌ 退出桌宠",
         "menu_toggle_pet": "👁️ 显示/隐藏桌宠",
         "menu_quit_all": "❌ 彻底退出",
+        "menu_add_pet": "🐾 添加伙伴",
+        "menu_add_pet_cap": "已达上限（最多 {max} 只）",
+        "menu_close_pet": "🚪 关闭此角色",
+        "menu_close_all": "🚪 关闭全部角色",
         "menu_play": "播放",
         "menu_voice": "语音",
         "menu_walk": "🚶 让她散散步",
@@ -126,6 +133,9 @@ _STRINGS = {
         "walk_normal": "中（正常活跃）",
         "walk_high": "高（经常溜达）",
         "walk_manual_hint": "关闭自动走动后，也可以右键桌宠 → 让她散散步。",
+        "settings_walk_effect": "走动特效",
+        "walk_effect_dust": "扬尘（默认）",
+        "walk_effect_star": "星空（漂浮蓝白星星）",
         "settings_ai": "AI 对话设置（Z.AI / 智谱 GLM）",
         "ai_preset": "服务预设",
         "ai_key": "API Key",
@@ -257,6 +267,10 @@ _STRINGS = {
         "menu_quit": "❌ Quit",
         "menu_toggle_pet": "👁️ Show/hide pet",
         "menu_quit_all": "❌ Quit completely",
+        "menu_add_pet": "🐾 Add companion",
+        "menu_add_pet_cap": "Limit reached (max {max} pets)",
+        "menu_close_pet": "🚪 Close this pet",
+        "menu_close_all": "🚪 Close all pets",
         "menu_play": "Play",
         "menu_voice": "Voice",
         "menu_walk": "🚶 Take a walk",
@@ -319,6 +333,9 @@ _STRINGS = {
         "walk_normal": "Normal",
         "walk_high": "High (often strolls)",
         "walk_manual_hint": "With auto-walk off, right-click the pet → Take a walk.",
+        "settings_walk_effect": "Walk effect",
+        "walk_effect_dust": "Dust (default)",
+        "walk_effect_star": "Starry sky (floating blue stars)",
         "settings_ai": "AI chat (Z.AI / Zhipu GLM)",
         "ai_preset": "Preset",
         "ai_key": "API Key",
@@ -453,6 +470,9 @@ def normalize_app_config(raw):
     elif "walk_enabled" in raw:
         # 兼容旧字段：关掉自动走动 → off，其余保持 normal
         cfg["walk_activity"] = "normal" if raw.get("walk_enabled") else "off"
+    effect = raw.get("walk_effect")
+    if isinstance(effect, str) and effect.strip().lower() in WALK_EFFECTS:
+        cfg["walk_effect"] = effect.strip().lower()
     return cfg
 
 

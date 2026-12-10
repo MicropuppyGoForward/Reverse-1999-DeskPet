@@ -14,7 +14,8 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                                QLabel, QPushButton, QSpinBox, QDoubleSpinBox, QFormLayout,
                                QLineEdit, QTextEdit, QMessageBox, QGroupBox, QDialog,
                                QTreeWidget, QTreeWidgetItem, QComboBox, QCheckBox,
-                               QTextBrowser, QPlainTextEdit, QRadioButton, QProgressBar, QStackedWidget)
+                               QTextBrowser, QPlainTextEdit, QRadioButton, QProgressBar, QStackedWidget,
+                               QScrollArea, QFrame)
 from PySide6.QtGui import QPixmap, QIcon
 from PySide6.QtCore import Qt, QProcess, QUrl, QTimer, Signal, QThread
 from PySide6.QtMultimedia import QMediaPlayer, QAudioOutput
@@ -324,6 +325,30 @@ class VoiceJob(QThread):
             self.done.emit(False, str(e))
 
 
+class UdimoJob(QThread):
+    log_line = Signal(str)
+    done = Signal(bool, str)
+
+    def __init__(self, target, force=False, parent=None):
+        super().__init__(parent)
+        self.target = target
+        self.force = force
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        try:
+            import spider
+            ok = spider.supplement_udimo(self.target, force=self.force,
+                                         log=self.log_line.emit,
+                                         should_stop=lambda: self._stop)
+            self.done.emit(bool(ok), "" if ok else "尤提姆补充未完成")
+        except Exception as e:
+            self.done.emit(False, str(e))
+
+
 class BatchVoiceJob(QThread):
     log_line = Signal(str)
     done = Signal(int, int)
@@ -451,6 +476,10 @@ class DetailDialog(QDialog):
         self.btn_fetch_voice = QPushButton(i18n.t("btn_fetch_voice"))
         self.btn_fetch_voice.clicked.connect(self.fetch_voice)
         layout.addWidget(self.btn_fetch_voice)
+
+        self.btn_fetch_udimo = QPushButton(i18n.t("btn_fetch_udimo"))
+        self.btn_fetch_udimo.clicked.connect(self.fetch_udimo)
+        layout.addWidget(self.btn_fetch_udimo)
 
         self.btn_refine_tone = QPushButton("🎭 提炼说话语气")
         self.btn_refine_tone.clicked.connect(self.refine_tone)
@@ -636,6 +665,29 @@ class DetailDialog(QDialog):
             self.lore_log.appendPlainText("✅ 语音补齐完成。")
         else:
             self.lore_log.appendPlainText(f"❌ 语音补齐失败：{error or '未知原因'}")
+        self.load_details()
+
+    def fetch_udimo(self):
+        if getattr(self, "udimo_job", None) and self.udimo_job.isRunning():
+            self.udimo_job.stop()
+            self.btn_fetch_udimo.setText("⏳ 正在停止……")
+            return
+        base_name = (self.config or {}).get("base") or re.sub(r"(_\d+)?(_insight2)?$", "", self.char_name) or self.char_name
+        self.lore_log.clear()
+        self.lore_log.appendPlainText(f"开始为 {base_name} 检查并补充尤提姆模型……")
+        self.btn_fetch_udimo.setText("⏹ 取消补充")
+        self.udimo_job = UdimoJob(base_name, parent=self)
+        self.udimo_job.log_line.connect(self.append_lore_log)
+        self.udimo_job.done.connect(self.on_udimo_finished)
+        self.udimo_job.start()
+
+    def on_udimo_finished(self, ok, error):
+        self.btn_fetch_udimo.setEnabled(True)
+        self.btn_fetch_udimo.setText(i18n.t("btn_fetch_udimo"))
+        if ok:
+            self.lore_log.appendPlainText("✅ 尤提姆补充完成（重启桌宠后生效）。")
+        else:
+            self.lore_log.appendPlainText(f"❌ 尤提姆补充未完成：{error or '未知原因'}")
         self.load_details()
 
     def refine_tone(self):
@@ -1564,8 +1616,8 @@ class PanelWindow(QMainWindow):
 
     # ================= 2. 偏好设置 =================
     def init_settings_tab(self):
-        self.tab_settings = QWidget()
-        layout = QVBoxLayout(self.tab_settings)
+        content = QWidget()
+        layout = QVBoxLayout(content)
         group = QGroupBox(i18n.t("settings_run"))
         form_layout = QFormLayout()
 
@@ -1600,6 +1652,12 @@ class PanelWindow(QMainWindow):
         walk_hint.setWordWrap(True)
         walk_hint.setStyleSheet("color: #888; font-size: 11px;")
         form_layout.addRow("", walk_hint)
+
+        # 走动特效：dust（扬尘）/ star（星空），对应 index.html 的 GAIT_EFFECTS 注册表
+        self.combo_walk_effect = QComboBox()
+        self.combo_walk_effect.addItem(i18n.t("walk_effect_dust"), "dust")
+        self.combo_walk_effect.addItem(i18n.t("walk_effect_star"), "star")
+        form_layout.addRow(i18n.t("settings_walk_effect") + ":", self.combo_walk_effect)
 
         # 👇 新增：窗口大小设置
         self.spin_width = QSpinBox()
@@ -1693,6 +1751,12 @@ class PanelWindow(QMainWindow):
         self.btn_save_settings.clicked.connect(self.save_settings_from_ui)
         layout.addWidget(self.btn_save_settings)
         layout.addStretch()
+        # 设置项较多，小屏幕窗口变矮时内容可能放不下：整体包一层滚动区
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.NoFrame)
+        scroll.setWidget(content)
+        self.tab_settings = scroll
         self.tabs.addTab(self.tab_settings, i18n.t("tab_settings"))
 
     def rerun_oobe(self):
@@ -1774,13 +1838,13 @@ class PanelWindow(QMainWindow):
         self.check_stream.setChecked(bool(cfg.get("stream", True)))
 
         app = i18n.load_app_config(DATA_DIR)
+        combo_defaults = {"walk_activity": "normal", "walk_effect": "dust"}
         for combo, key in ((self.combo_ui_lang, "ui_lang"),
                            (self.combo_voice_lang, "voice_lang"),
                            (self.combo_subtitle_lang, "subtitle_lang"),
-                           (self.combo_walk, "walk_activity")):
-            index = combo.findData(app.get(key) or "zh")
-            if key == "walk_activity":
-                index = combo.findData(app.get(key) or "normal")
+                           (self.combo_walk, "walk_activity"),
+                           (self.combo_walk_effect, "walk_effect")):
+            index = combo.findData(app.get(key) or combo_defaults.get(key, "zh"))
             if index >= 0:
                 combo.setCurrentIndex(index)
 
@@ -1826,6 +1890,7 @@ class PanelWindow(QMainWindow):
             "voice_lang": self.combo_voice_lang.currentData() or "zh",
             "subtitle_lang": self.combo_subtitle_lang.currentData() or "zh",
             "walk_activity": self.combo_walk.currentData() or "normal",
+            "walk_effect": self.combo_walk_effect.currentData() or "dust",
         })
         i18n.save_app_config(DATA_DIR, app_cfg)
         api_key = ""

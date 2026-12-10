@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <img alt="version" src="https://img.shields.io/badge/version-2.2.1-d4b278">
+  <img alt="version" src="https://img.shields.io/badge/version-3.0.5-d4b278">
   <img alt="platform" src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20x64-4c8eda">
   <img alt="license" src="https://img.shields.io/badge/license-MIT%20%2B%20asset%20terms-8b8f98">
 </p>
@@ -43,7 +43,7 @@ Reverse1999Pet 把《重返未来：1999》的角色带到 Windows 桌面：她�
 
 ### 下载与安装
 
-1. 前往 [Releases](https://github.com/MicropuppyGoForward/Reverse-1999-DeskPet/releases) 下载最新安装包（v2.2.1，`setup.exe`）。
+1. 前往 [Releases](https://github.com/MicropuppyGoForward/Reverse-1999-DeskPet/releases) 下载最新安装包（v3.0.5，`setup.exe`）。
 2. 建议安装到当前用户目录（默认 `%LOCALAPPDATA%\Reverse1999Pet`），无需管理员权限。
 3. 首次启动进入开箱引导；没有智谱 API Key 可以先跳过，之后在偏好设置里补。
 4. 角色素材按需下载（约 5–8 MB / 角色），稍等片刻就能在桌面上见到她。
@@ -62,11 +62,19 @@ Reverse1999Pet 把《重返未来：1999》的角色带到 Windows 桌面：她�
 需要 Windows 与 Python 3.12（开发环境已验证）。
 
 ```bat
-python -m pip install PySide6 pygame requests urllib3
+python -m pip install -r requirements-dev.txt
+set REVERSE1999_DATA_DIR=%TEMP%\r1999-dev
 python panel.py
 ```
 
-首次运行会创建配置并进入开箱引导；面板随后启动桌宠（`main.py`）。角色素材不随源码分发，需要在程序内联网下载。
+首次运行会创建配置并进入开箱引导；面板随后启动桌宠（`main.py`）。角色素材不随源码分发，需要在程序内联网下载。开发约定、协作规则与检查命令见 [`AGENTS.md`](AGENTS.md)、[`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)；改完代码运行 `tools\check.ps1`。
+
+### 参与开发
+
+- [`AGENTS.md`](AGENTS.md)：AI/人类协作者都必须遵守的契约与硬性约束
+- [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md)：环境、运行、测试、构建、排障
+- [`docs/COLLABORATION.md`](docs/COLLABORATION.md) 与 [`docs/TASKS.md`](docs/TASKS.md)：多 agent 协作、任务认领与文件所有权
+- [`docs/QODER_ONBOARDING.md`](docs/QODER_ONBOARDING.md)：Qoder 首次进入工作区的步骤
 
 ### 目录结构
 
@@ -123,7 +131,7 @@ This is a **free, open-source, non-profit** fan project, not affiliated with Blu
 
 ### Download & install
 
-1. Get the latest installer (`setup.exe`, v2.2.1) from [Releases](https://github.com/MicropuppyGoForward/Reverse-1999-DeskPet/releases).
+1. Get the latest installer (`setup.exe`, v3.0.5) from [Releases](https://github.com/MicropuppyGoForward/Reverse-1999-DeskPet/releases).
 2. Install for the current user (defaults to `%LOCALAPPDATA%\Reverse1999Pet`); administrator rights are not required.
 3. On first launch, follow the OOBE. You can skip the Zhipu API key and add it later in Preferences.
 4. Character assets are downloaded on demand (~5–8 MB per character); she will appear on your desktop shortly.
@@ -142,11 +150,12 @@ This is a **free, open-source, non-profit** fan project, not affiliated with Blu
 Requires Windows and Python 3.12 (verified in the development environment).
 
 ```bat
-python -m pip install PySide6 pygame requests urllib3
+python -m pip install -r requirements-dev.txt
+set REVERSE1999_DATA_DIR=%TEMP%\r1999-dev
 python panel.py
 ```
 
-The first run creates the configuration and starts the OOBE; the panel then launches the pet (`main.py`). Character assets are not included with the source and are downloaded inside the app.
+The first run creates the configuration and starts the OOBE; the panel then launches the pet (`main.py`). Character assets are not included with the source and are downloaded inside the app. See [`AGENTS.md`](AGENTS.md) and [`docs/DEVELOPMENT.md`](docs/DEVELOPMENT.md) for conventions, collaboration rules, and the check command (`tools\check.ps1`).
 
 ### Project layout
 

@@ -1,0 +1,29 @@
+# Environment / assets
+.venv/
+__pycache__/
+*.pyc
+characters/
+res/
+dist/
+build/
+build_out/
+backup.rar
+*.rar
+
+# Secrets and local configuration
+setting.txt
+ai_config.json
+app_config.json
+userdata/
+
+# Vendored binaries (keep the README / ICD json)
+vendor/prereq/
+vendor/**/*.dll
+
+# Generated / scratch
+_*.png
+*.log
+.qoder/cache/
+.qoder/index/
+.idea/
+.vscode/

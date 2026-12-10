@@ -1,4 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
+# Legacy reference only: build.bat is the authoritative build recipe; this spec is not invoked.
 
 
 a = Analysis(
