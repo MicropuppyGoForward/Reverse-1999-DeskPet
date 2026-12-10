@@ -29,6 +29,8 @@ paths:
   `window.petPlayer.skeleton` (`x` sway, `y` bob, `scaleX` facing) plus the
   `#gait-shadow` / `#gait-dust` layers. It must stay reversible:
   `stopGait()` returns `x=0`, `y=-550`, lean 0 without changing the stage.
+- `window.setFacing(dir)` mirrors the skeleton only (no walk lean); cross-talk
+  uses it so pets that do not need to walk still face each other.
 - If a future model ships a real `walk|run|move` animation, `gaitFindWalkClip()`
   loops it and reduces procedural sway; otherwise the procedural gait is used.
 - Walk effects live in the `window.GAIT_EFFECTS` registry (`registerGaitEffect(id,

@@ -40,6 +40,7 @@ pyinstaller --noconfirm --clean --onedir --windowed --name "Reverse1999_pet" --d
  --hidden-import="spider" ^
  --hidden-import="i18n" ^
  --hidden-import="tone" ^
+ --hidden-import="crosstalk" ^
  --hidden-import="app_paths" ^
  --hidden-import="secretbox" ^
  --hidden-import="version" ^

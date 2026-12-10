@@ -690,3 +690,74 @@ def build_messages(system_prompt, history, user_message):
             messages.append({"role": role, "content": str(content)})
     messages.append({"role": "user", "content": str(user_message)})
     return messages
+
+
+# ================= 桌宠互聊（Cross-talk） =================
+CROSS_TALK_MAX_CHARS = 48
+
+_CROSS_TALK_RULES = {
+    "zh": (
+        "【桌宠互聊】你正在和 {partners} 闲聊，而不是在和用户对话；"
+        "司辰（玩家）不在场，不要用「司辰」等对玩家的称呼叫同伴，直呼名字或用普通代称即可。"
+        "只输出你要说的台词本身：一到两句、总共不超过 {limit} 字；"
+        "不要带「名字：」「A：」之类的说话人前缀，不要分行列多人的台词。"
+        "话题贴近日常小事（天气、吃喝、休息、身边的小发现等），可以自然带出各自的习惯或身份，"
+        "但不要展开宏大世界观、组织阴谋或剧情变故，不要提「暴雨」等背景设定；"
+        "不要写动作、神态、括号或星号；不要向用户提问；"
+        "不要重复对方刚说的话；保持你的角色语气。"
+        "对话记录里的 [名字] 只是格式标记，不要模仿。"
+    ),
+    "en": (
+        "[Pet cross-talk] You are casually chatting with {partners}, not with the user; "
+        "the player (Timekeeper) is not part of this chat — never address your partners "
+        "with player-facing titles such as 'Timekeeper' or 'Sichen'; use their names or "
+        "plain forms of address. "
+        "Output only your spoken line: one or two short sentences, at most {limit} "
+        "characters total, with no 'Name:' or 'A:' speaker prefixes and no multiple "
+        "speakers on separate lines. "
+        "Keep the topic on everyday small talk (weather, food, rest, small things around you); "
+        "you may hint at your own habits or identity, but do not expand on grand world lore, "
+        "factions, plots or catastrophes — never bring up the 'Storm' or similar setting events. "
+        "No actions, expressions, parentheses or asterisks; do not ask the user anything; "
+        "do not repeat what the others just said; keep your character voice. "
+        "Transcript lines like [name] are just formatting — do not copy the prefix."
+    ),
+}
+
+
+def display_name(lore, lang="zh", fallback=""):
+    """取角色展示名：优先 lore 的中/英文名，其次回退目录名。"""
+    if isinstance(lore, dict):
+        keys = ("name_en", "name_zh") if lang == "en" else ("name_zh", "name_en")
+        for key in keys:
+            value = (lore.get(key) or "").strip()
+            if value:
+                return value
+    return fallback
+
+
+def build_cross_talk_messages(speaker_name, partner_names, transcript,
+                              lore=None, subtitles=None, state="", lang="zh",
+                              char_dir=None, char_config=None):
+    """互聊用的 messages：只含 system + user，不读写角色的私聊历史。"""
+    lang = "en" if lang == "en" else "zh"
+    partners = ", ".join(partner_names) if lang == "en" else "、".join(partner_names)
+    system_prompt = build_system_prompt(
+        lore=lore, subtitles=subtitles, user_message="", state=state, lang=lang,
+        char_dir=char_dir, char_config=char_config)
+    system_prompt += "\n\n" + _CROSS_TALK_RULES[lang].format(
+        partners=partners or ("others" if lang == "en" else "同伴"),
+        limit=CROSS_TALK_MAX_CHARS)
+    if transcript:
+        if lang == "en":
+            user = (f"[Conversation so far]\n{transcript}\n\n"
+                    f"Now it is your turn ({speaker_name}) — say one short everyday line.")
+        else:
+            user = f"【对话记录】\n{transcript}\n\n现在轮到你（{speaker_name}）说话，只输出一句家常台词。"
+    elif lang == "en":
+        user = (f"You ({speaker_name}) speak first — "
+                f"say one short everyday line to start the chat.")
+    else:
+        user = f"由你（{speaker_name}）先开口，说一句家常话开启这次闲聊。"
+    return [{"role": "system", "content": system_prompt},
+            {"role": "user", "content": user}]

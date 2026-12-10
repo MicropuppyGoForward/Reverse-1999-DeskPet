@@ -22,11 +22,14 @@ APP_DEFAULTS = {
     "oobe_completed_at": "",
     "walk_activity": "normal",
     "walk_effect": "dust",
+    "cross_talk": "low",
 }
 
 WALK_LEVELS = ("off", "low", "normal", "high")
 # 走动特效（index.html 注册表 GAIT_EFFECTS 的内置 id）；新增特效时三处同步：这里、index.html、面板下拉
 WALK_EFFECTS = ("dust", "star")
+# 桌宠互聊频率档位（main.py 的 CrossTalkManager 消费）
+CROSS_TALK_LEVELS = ("off", "low", "normal", "high")
 
 UI_LANGS = ("zh", "en")
 VOICE_LANGS = ("zh", "en")
@@ -136,6 +139,12 @@ _STRINGS = {
         "settings_walk_effect": "走动特效",
         "walk_effect_dust": "扬尘（默认）",
         "walk_effect_star": "星空（漂浮蓝白星星）",
+        "settings_cross_talk": "桌宠互聊频率",
+        "cross_talk_off": "关闭",
+        "cross_talk_low": "低（约 6–9 分钟一次）",
+        "cross_talk_normal": "中（约 3–5 分钟一次）",
+        "cross_talk_high": "高（约 1.5–2.5 分钟一次）",
+        "cross_talk_hint": "同屏至少 2 只桌宠时会自己聊几句；未配置 AI 时改用角色自带闲聊语音。",
         "settings_ai": "AI 对话设置（Z.AI / 智谱 GLM）",
         "ai_preset": "服务预设",
         "ai_key": "API Key",
@@ -336,6 +345,12 @@ _STRINGS = {
         "settings_walk_effect": "Walk effect",
         "walk_effect_dust": "Dust (default)",
         "walk_effect_star": "Starry sky (floating blue stars)",
+        "settings_cross_talk": "Pet cross-talk frequency",
+        "cross_talk_off": "Off",
+        "cross_talk_low": "Low (~6–9 min)",
+        "cross_talk_normal": "Normal (~3–5 min)",
+        "cross_talk_high": "High (~1.5–2.5 min)",
+        "cross_talk_hint": "Needs at least 2 pets on screen; falls back to built-in idle voice lines when AI is not configured.",
         "settings_ai": "AI chat (Z.AI / Zhipu GLM)",
         "ai_preset": "Preset",
         "ai_key": "API Key",
@@ -473,6 +488,9 @@ def normalize_app_config(raw):
     effect = raw.get("walk_effect")
     if isinstance(effect, str) and effect.strip().lower() in WALK_EFFECTS:
         cfg["walk_effect"] = effect.strip().lower()
+    cross = raw.get("cross_talk")
+    if isinstance(cross, str) and cross.strip().lower() in CROSS_TALK_LEVELS:
+        cfg["cross_talk"] = cross.strip().lower()
     return cfg
 
 

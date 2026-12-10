@@ -61,6 +61,7 @@ import pygame
 import app_paths
 import persona
 import i18n
+import crosstalk
 import secretbox
 from datetime import datetime
 from PySide6.QtCore import Qt, QUrl, QPoint, QTimer, Signal, QThread
@@ -638,6 +639,7 @@ class DesktopPet(QMainWindow):
         self.ai_worker = None
         self.current_ai_text = ""
         self._ai_seq = 0
+        self._last_interaction_at = time.time()
         # 👇 角色形态（idle_special / channel_idle 等）与技能合卡状态
         self.char_dir = ""
         self.current_state = ""
@@ -832,10 +834,22 @@ class DesktopPet(QMainWindow):
         """多皮肤共享同一角色的对话历史。"""
         return self.char_config.get("base") or self.current_char or "default"
 
+    def _note_interaction(self):
+        """记录用户互动时间，并打断正在进行的桌宠互聊。"""
+        self._last_interaction_at = time.time()
+        cross = getattr(self._manager, "cross_talk", None)
+        if cross is not None:
+            cross.cancel("user")
+
+    def _cross_talk_busy(self):
+        cross = getattr(self._manager, "cross_talk", None)
+        return bool(cross and cross.busy)
+
     def ask_ai(self, user_message):
         user_message = (user_message or "").strip()
         if not user_message:
             return
+        self._note_interaction()
 
         cfg = AI_CONFIG
         if not (cfg.get("api_key") or AI_API_KEY):
@@ -1552,30 +1566,32 @@ class DesktopPet(QMainWindow):
                 return os.path.splitext(name)[0]
         return ""
 
+    def pick_idle_chat_line(self):
+        """按当前时段从角色自带闲聊池挑一条（返回文件名，可能为空）。"""
+        chats = self.char_config.get("idle_chats", {})
+        if not chats:
+            return ""
+        hour = datetime.now().hour
+        if 5 <= hour < 12:
+            time_key = "default" if random.random() < 0.4 else "morning"
+        elif 18 <= hour < 24:
+            time_key = "default" if random.random() < 0.4 else "night"
+        else:
+            time_key = "default"
+        pool = chats.get(time_key, []) or chats.get("default", [])
+        if not pool:
+            return ""
+        return random.choice(pool)
+
     def trigger_idle_chat(self):
         if self._in_udimo_mode or self.is_sleeping or self.is_dragging or self.is_switching:
             return
         if self.action_cooldown > 0:  # 👈 核心：冷却中直接跳过，不许动！
             return
-        chats = self.char_config.get("idle_chats", {})
-        if not chats: return
-        hour = datetime.now().hour
-        if 5 <= hour < 12:
-            if random.random() < 0.4:
-                time_key = "default"
-            else:
-                time_key = "morning"
-        elif 18 <= hour < 24:
-            if random.random() < 0.4:
-                time_key = "default"
-            else:
-                time_key = "night"
-        else:
-            time_key = "default"
-        pool = chats.get(time_key, [])
-        if not pool: pool = chats.get("default", [])
-        if pool and random.random() < 0.4:
-            voice = random.choice(pool)
+        if self._cross_talk_busy():
+            return
+        voice = self.pick_idle_chat_line()
+        if voice and random.random() < 0.4:
             self.play_sound(os.path.splitext(voice)[0], priority=10)  # 闲聊最低，不抢任何语音
             self.play_js("window.playAction('posture')")
 
@@ -1704,6 +1720,7 @@ class DesktopPet(QMainWindow):
 
     def switch_character(self, new_char):
         if new_char == self.current_char or self.is_switching: return
+        self._note_interaction()
         self.stop_walk("switch")
         self.is_switching = True
         self.wake_up()
@@ -1886,6 +1903,13 @@ class DesktopPet(QMainWindow):
         self.walk_timer.start()
         return True
 
+    def face_towards(self, target_x):
+        """让角色面向桌面上的某个点（只镜像朝向，不带动走路倾斜）。"""
+        center = self.x() + self.width() / 2.0
+        direction = 1 if target_x >= center else -1
+        self.walk_dir = direction
+        self.play_js(f"if (window.setFacing) window.setFacing({direction})")
+
     def stop_walk(self, reason=""):
         if not self.is_walking:
             return
@@ -1938,6 +1962,8 @@ class DesktopPet(QMainWindow):
             self.start_walk(manual=True)
 
     def maybe_walk(self):
+        if self._cross_talk_busy():
+            return False
         if not self._can_walk():
             return False
         if time.time() < self.next_walk_at:
@@ -1985,6 +2011,8 @@ class DesktopPet(QMainWindow):
                 or self.is_switching or self.is_walking):
             return
         if self.action_cooldown > 0:  # 👈 核心：冷却中直接跳过，不许动！
+            return
+        if self._cross_talk_busy():
             return
         # 散步优先：到点了就出门溜达一圈，不再叠加 idle 动作
         if self.maybe_walk():
@@ -2159,6 +2187,7 @@ class DesktopPet(QMainWindow):
             event.accept()
     def closeEvent(self, event):
         """当触发退出时，确保托盘图标也一起清理掉"""
+        self._note_interaction()
         if hasattr(self, 'tray_icon') and self.tray_icon.isVisible():
             self.tray_icon.hide()
         event.accept()
@@ -2177,6 +2206,7 @@ class DesktopPet(QMainWindow):
 
     def mousePressEvent(self, event):
         if event.button() == Qt.LeftButton:
+            self._note_interaction()
             self._udimo_interact()
             self._press_was_udimo = self._in_udimo_mode
             self.stop_walk("click")
@@ -2194,6 +2224,7 @@ class DesktopPet(QMainWindow):
 
     def mouseDoubleClickEvent(self, event):
         if event.button() == Qt.LeftButton:
+            self._note_interaction()
             self.stop_walk("chat")
             self.long_press_timer.stop()
             self.is_dragging = False
@@ -2236,6 +2267,7 @@ class DesktopPet(QMainWindow):
 
     def contextMenuEvent(self, event):
         print("【UI】触发右键菜单")
+        self._note_interaction()
         self.stop_walk("menu")
         self.wake_up()
         self._udimo_interact()
@@ -2388,6 +2420,325 @@ def _sanitize_roster(entries, char_root="characters", limit=MAX_PETS - 1):
     return result
 
 
+# ================= 桌宠互聊 =================
+class CrossTalkManager:
+    """多只桌宠之间的自发闲聊：先走到一起，再随机 2~4 句；AI 优先，失败回退本地台词。"""
+
+    AI_TIMEOUT_MS = 12000
+    SESSION_MAX_SEC = 90.0
+    GATHER_MAX_SEC = 12.0
+    GATHER_SPEED = 120
+
+    def __init__(self, manager):
+        self.manager = manager
+        self.busy = False
+        self.level = crosstalk.DEFAULT_LEVEL
+        self.wait_scale = 1.0  # 测试用：缩放字幕/语音之间的等待
+        self.rng = random
+        self._token = 0
+        self._timer = QTimer()
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._on_timer)
+        self._session_deadline = 0.0
+        self._gather_deadline = 0.0
+        self._participants = []
+        self._line_speakers = []
+        self._transcript = []  # [(name, line)]
+        self._workers = []
+        self._line_dur = 4.0
+        self._walk_backup = {}
+
+    # ---- 调度 ----
+    def start(self):
+        self.level = self._current_level()
+        restored = len(getattr(self.manager, "pets", [])) > 1
+        self._schedule(crosstalk.first_delay(self.level, self.rng, restored=restored))
+
+    def _current_level(self):
+        try:
+            cfg = i18n.load_app_config(DATA_DIR)
+        except Exception:
+            cfg = {}
+        return crosstalk.normalize_level(cfg.get("cross_talk"))
+
+    def _schedule(self, delay):
+        # off 时保留 60s 低频轮询：面板改回开启后无需重启桌宠
+        self._timer.start(int(max(1.0, delay if delay is not None else 60.0) * 1000))
+
+    def _on_timer(self):
+        if self.busy:
+            return
+        self.level = self._current_level()
+        if self.level == "off":
+            self._schedule(None)
+            return
+        now = time.time()
+        eligible = [pet for pet in getattr(self.manager, "pets", [])
+                    if crosstalk.is_eligible(pet, now)]
+        if len(eligible) < 2:
+            self._schedule(crosstalk.next_delay(self.level, self.rng))
+            return
+        self._begin(crosstalk.pick_participants(eligible, self.rng))
+
+    def _begin(self, participants):
+        self.busy = True
+        self._token += 1
+        self._participants = list(participants)
+        self._line_speakers = [participants[i]
+                               for i in crosstalk.plan_lines(participants, self.rng)]
+        self._transcript = []
+        self._session_deadline = time.time() + self.GATHER_MAX_SEC + self.SESSION_MAX_SEC
+        self._gather_deadline = time.time() + self.GATHER_MAX_SEC
+        print(f"【互聊】集合：{len(participants)} 只，{len(self._line_speakers)} 句")
+        self._gather(participants, self._token)
+
+    # ---- 集合 ----
+    def _gather(self, participants, token):
+        """参与者先走向彼此中点两侧；已经够近时保持原位，不把大家拆开。"""
+        if not participants:
+            self._start_lines(token)
+            return
+        ordered = sorted(participants, key=lambda pet: pet.x() + pet.width() / 2)
+        centers = [pet.x() + pet.width() / 2 for pet in ordered]
+        anchor = sum(centers) / len(centers)
+        spacing = max(90, int(min(pet.width() for pet in ordered) * 0.55))
+        desired_spread = spacing * (len(ordered) - 1)
+        moving = 0
+        if centers[-1] - centers[0] > desired_spread:
+            for i, pet in enumerate(ordered):
+                target = int(round(anchor - pet.width() / 2
+                                   + (i - (len(ordered) - 1) / 2) * spacing))
+                try:
+                    left, right, _area = pet._walk_area()
+                    target = min(max(target, left), right)
+                except Exception:
+                    pass
+                speed = getattr(pet, "walk_speed", 55)
+                self._walk_backup[id(pet)] = speed
+                pet.walk_speed = max(speed, self.GATHER_SPEED)
+                started = False
+                try:
+                    started = pet.start_walk(target_x=target, manual=True)
+                except Exception:
+                    started = False
+                if started:
+                    moving += 1
+                else:
+                    self._restore_speed(pet)
+        if moving == 0:
+            self._start_lines(token)
+            return
+        QTimer.singleShot(80, lambda: self._gather_tick(token))
+
+    def _gather_tick(self, token):
+        if token != self._token or not self.busy:
+            return
+        walking = [pet for pet in self._participants if getattr(pet, "is_walking", False)]
+        if walking and time.time() < self._gather_deadline:
+            QTimer.singleShot(80, lambda: self._gather_tick(token))
+            return
+        for pet in self._participants:
+            try:
+                if getattr(pet, "is_walking", False):
+                    pet.stop_walk("cross_talk")
+            except Exception:
+                pass
+        self._restore_speeds()
+        QTimer.singleShot(int(350 * self.wait_scale), lambda: self._start_lines(token))
+
+    def _start_lines(self, token):
+        if token != self._token or not self.busy:
+            return
+        centers = [pet.x() + pet.width() / 2 for pet in self._participants]
+        anchor = sum(centers) / len(centers) if centers else 0
+        for pet in self._participants:
+            try:
+                pet.face_towards(anchor)
+            except Exception:
+                pass
+        self._next_line(token, 0)
+
+    def _restore_speed(self, pet):
+        speed = self._walk_backup.pop(id(pet), None)
+        if speed is not None:
+            pet.walk_speed = speed
+
+    def _restore_speeds(self):
+        for pet in self._participants:
+            self._restore_speed(pet)
+
+    def _next_line(self, token, index):
+        if token != self._token or not self.busy:
+            return
+        if time.time() > self._session_deadline:
+            self._finish("timeout")
+            return
+        while index < len(self._line_speakers) and not self._still_valid(self._line_speakers[index]):
+            index += 1
+        if index >= len(self._line_speakers):
+            self._finish("done")
+            return
+        if len([pet for pet in self._participants if self._still_valid(pet)]) < 2:
+            self._finish("participants")
+            return
+        speaker = self._line_speakers[index]
+        if self._ai_ready():
+            self._speak_ai(token, index, speaker)
+        else:
+            self._speak_canned_from(token, index)
+
+    def _ai_ready(self):
+        cfg = AI_CONFIG or {}
+        return bool(cfg.get("api_key") or AI_API_KEY)
+
+    def _still_valid(self, pet):
+        if pet not in getattr(self.manager, "pets", []):
+            return False
+        for attr in ("is_sleeping", "is_dragging", "is_switching", "is_walking", "_in_udimo_mode"):
+            if getattr(pet, attr, False):
+                return False
+        visible = getattr(pet, "isVisible", None)
+        return not (callable(visible) and not visible())
+
+    @staticmethod
+    def _display_name(pet, lang):
+        return persona.display_name(
+            getattr(pet, "lore", None), lang, getattr(pet, "current_char", "") or "")
+
+    def _speak_ai(self, token, index, speaker):
+        cfg = dict(AI_CONFIG or {})
+        cfg["max_tokens"] = 80
+        lang = i18n.reply_lang(getattr(speaker, "app_config", None))
+        speaker_name = self._display_name(speaker, lang)
+        partners = [self._display_name(pet, lang) for pet in self._participants
+                    if pet is not speaker and self._still_valid(pet)]
+        fresh_lore = getattr(speaker, "lore", None)
+        try:
+            fresh = persona.load_lore(speaker.char_dir, speaker.char_config)
+            if fresh is not None:
+                fresh_lore = fresh
+                speaker.lore = fresh
+        except Exception:
+            pass
+        messages = persona.build_cross_talk_messages(
+            speaker_name, partners, crosstalk.transcript_text(self._transcript),
+            lore=fresh_lore, subtitles=getattr(speaker, "subtitle_cache", None),
+            state=getattr(speaker, "current_state", ""), lang=lang,
+            char_dir=getattr(speaker, "char_dir", None),
+            char_config=getattr(speaker, "char_config", None))
+        done = []
+
+        def settle():
+            if done:
+                return False
+            done.append(True)
+            return token == self._token and self.busy
+
+        def on_reply(reply):
+            if not settle():
+                return
+            text = crosstalk.clean_line(reply, names=[speaker_name] + partners)
+            if not text:
+                self._speak_canned_from(token, index)
+                return
+            self._transcript.append((speaker_name, text))
+            self._deliver(speaker, text)
+            self._advance(token, index)
+
+        def on_failed(reason):
+            if not settle():
+                return
+            print(f"【互聊】AI 失败({reason})，回退本地台词")
+            self._speak_canned_from(token, index)
+
+        worker = AIChatWorker(messages, cfg)
+        worker.reply_received.connect(on_reply)
+        worker.failed.connect(on_failed)
+        self._workers.append(worker)
+        QTimer.singleShot(self.AI_TIMEOUT_MS, lambda: on_failed("timeout"))
+        worker.start()
+
+    def _deliver(self, speaker, text):
+        self._line_dur = crosstalk.line_duration(text)
+        gesture = "giddy" if self.rng.random() < 0.5 else "posture"
+        try:
+            speaker.play_js(f"window.showSubtitleStream({json.dumps(text)}, {self._line_dur})")
+            speaker.play_js(f"window.playAction('{gesture}')")
+        except Exception:
+            pass
+
+    def _advance(self, token, index):
+        gap = self._line_dur + self.rng.uniform(1.0, 1.8)
+        delay = max(0.0, gap * self.wait_scale)
+        QTimer.singleShot(int(delay * 1000), lambda: self._next_line(token, index + 1))
+
+    def _speak_canned_from(self, token, index):
+        """从第 index 句起全部改播本地台词（无 AI / AI 失败 / 空回复）。"""
+        if token != self._token or not self.busy:
+            return
+        while index < len(self._line_speakers) and not self._still_valid(self._line_speakers[index]):
+            index += 1
+        if index >= len(self._line_speakers):
+            self._finish("done")
+            return
+        speaker = self._line_speakers[index]
+        played = False
+        try:
+            line = speaker.pick_idle_chat_line()
+            if line:
+                played = speaker.play_sound(os.path.splitext(line)[0], priority=10)
+                if played:
+                    speaker.play_js("window.playAction('posture')")
+        except Exception:
+            played = False
+        if played:
+            wait = max(1.5, getattr(speaker, "audio_end_time", 0.0) - time.time())
+        else:
+            wait = 0.3
+        delay = (wait + self.rng.uniform(1.0, 1.8)) * self.wait_scale
+        QTimer.singleShot(int(max(0.0, delay) * 1000),
+                          lambda: self._speak_canned_from(token, index + 1))
+
+    def cancel(self, reason="user"):
+        if not self.busy:
+            return
+        self._token += 1
+        for pet in self._participants:
+            try:
+                pet.play_js("window.hideSubtitle()")
+            except Exception:
+                pass
+        self._finish(reason)
+
+    def _finish(self, reason):
+        for pet in self._participants:
+            try:
+                if getattr(pet, "is_walking", False):
+                    pet.stop_walk("cross_talk")
+            except Exception:
+                pass
+        self._restore_speeds()
+        for pet in self._participants:
+            try:
+                pet.play_js("window.hideSubtitle()")
+            except Exception:
+                pass
+        for worker in self._workers:
+            try:
+                if worker.isRunning():
+                    worker.cancel()
+            except Exception:
+                pass
+        self._workers = []
+        self.busy = False
+        self._participants = []
+        self._line_speakers = []
+        self._transcript = []
+        self.level = self._current_level()
+        print(f"【互聊】结束({reason})")
+        self._schedule(crosstalk.next_delay(self.level, self.rng, after_talk=True))
+
+
 # ================= 多角色管理 =================
 class PetManager:
     """单进程内多窗口共存：共享 HTTP 服务器，伙伴名录持久化，托盘统一管理。"""
@@ -2395,6 +2746,7 @@ class PetManager:
     def __init__(self, app):
         self.app = app
         self.pets = []
+        self.cross_talk = CrossTalkManager(self)
         self.tray_icon = None
         self.tray_menu = None
         self._tray_refresh_pending = False
@@ -2408,6 +2760,7 @@ class PetManager:
                 break
             self.create_pet(initial_char=name)
         self.refresh_tray()
+        self.cross_talk.start()
 
     def can_add(self):
         return len(self.pets) < MAX_PETS
@@ -2434,6 +2787,7 @@ class PetManager:
         return pet
 
     def on_pet_closed(self, pet):
+        self.cross_talk.cancel("closed")
         if pet in self.pets:
             self.pets.remove(pet)
         pet.deleteLater()
@@ -2446,6 +2800,7 @@ class PetManager:
         self.refresh_tray()
 
     def close_all(self):
+        self.cross_talk.cancel("closed")
         for pet in list(self.pets):
             pet.close()
 
@@ -2547,6 +2902,8 @@ class PetManager:
 
     def _set_pet_visible(self, pet, visible):
         if pet.isVisible() != bool(visible):
+            if not visible:
+                self.cross_talk.cancel("hidden")
             pet.setVisible(bool(visible))
             self.refresh_tray()
 

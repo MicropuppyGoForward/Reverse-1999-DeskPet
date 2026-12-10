@@ -168,6 +168,117 @@ def test_app_config_normalization() -> None:
     assert i18n.normalize_app_config({"walk_effect": "bogus"})["walk_effect"] == "dust"
     assert i18n.normalize_app_config(None)["walk_effect"] == "dust"
     assert i18n.normalize_app_config({"walk_activity": "high"})["walk_activity"] == "high"
+    assert i18n.normalize_app_config({})["cross_talk"] == "low"
+    assert i18n.normalize_app_config({"cross_talk": "HIGH"})["cross_talk"] == "high"
+    assert i18n.normalize_app_config({"cross_talk": "off"})["cross_talk"] == "off"
+    assert i18n.normalize_app_config({"cross_talk": "bogus"})["cross_talk"] == "low"
+    assert i18n.normalize_app_config(None)["cross_talk"] == "low"
+
+
+class _FixedRng:
+    """Deterministic rng for the cross-talk helpers: uniform→midpoint, choice→script."""
+
+    def __init__(self, picks=None, randint_hi=False):
+        self.picks = list(picks or [])
+        self.randint_hi = randint_hi
+
+    def uniform(self, lo, hi):
+        return (lo + hi) / 2.0
+
+    def randint(self, lo, hi):
+        return hi if self.randint_hi else lo
+
+    def sample(self, population, k):
+        return list(population)[:k]
+
+    def choice(self, seq):
+        return self.picks.pop(0) if self.picks else seq[-1]
+
+    def random(self):
+        return 0.5
+
+
+def test_crosstalk_helpers() -> None:
+    import crosstalk
+    import persona
+
+    assert crosstalk.normalize_level("HIGH") == "high"
+    assert crosstalk.normalize_level("bogus") == "low"
+    rng = _FixedRng()
+    assert crosstalk.next_delay("off") is None
+    assert crosstalk.next_delay("low", rng) == 450.0
+    assert crosstalk.next_delay("normal", rng) == 240.0
+    assert crosstalk.next_delay("high", rng) == 120.0
+    assert crosstalk.next_delay("low", rng, after_talk=True) == 450.0 + 120
+    assert crosstalk.first_delay("off") is None
+    assert crosstalk.first_delay("low", rng) == 675.0
+    assert crosstalk.first_delay("low", rng, restored=True) == 695.0
+
+    class Pet:
+        def __init__(self, **kw):
+            self.is_sleeping = self.is_dragging = self.is_switching = self._in_udimo_mode = False
+            self.ai_worker = None
+            self._last_interaction_at = 0.0
+            self._visible = True
+            self.__dict__.update(kw)
+
+        def isVisible(self):
+            return self._visible
+
+    class Worker:
+        def isRunning(self):
+            return True
+
+    now = 1000.0
+    assert crosstalk.is_eligible(Pet(), now)
+    assert not crosstalk.is_eligible(Pet(_visible=False), now)
+    assert not crosstalk.is_eligible(Pet(is_sleeping=True), now)
+    assert not crosstalk.is_eligible(Pet(is_dragging=True), now)
+    assert not crosstalk.is_eligible(Pet(is_switching=True), now)
+    assert not crosstalk.is_eligible(Pet(is_walking=True), now)
+    assert not crosstalk.is_eligible(Pet(_in_udimo_mode=True), now)
+    assert not crosstalk.is_eligible(Pet(ai_worker=Worker()), now)
+    assert not crosstalk.is_eligible(Pet(_last_interaction_at=now - 5), now)
+
+    pets = [Pet() for _ in range(4)]
+    picked = crosstalk.pick_participants(pets, _FixedRng())
+    assert len(picked) == 2 and len({id(p) for p in picked}) == 2
+    assert crosstalk.pick_participants([Pet()], _FixedRng()) == []
+
+    plan = crosstalk.plan_lines([Pet(), Pet(), Pet()], _FixedRng([0, 1, 0, 1], randint_hi=True))
+    assert 2 <= len(plan) <= 4
+    assert all(a != b for a, b in zip(plan, plan[1:]))
+
+    assert crosstalk.line_duration("短") == 4.0
+    assert crosstalk.line_duration("字" * 100) == 7.0
+    assert 4.0 < crosstalk.line_duration("字" * 20) < 7.0
+
+    assert crosstalk.clean_line("「*叹气* 今天也好累啊。第二句不要」") == "今天也好累啊。"
+    assert crosstalk.clean_line("A：今天风好大。") == "今天风好大。"
+    assert crosstalk.clean_line("B: 哈哈，好吧。") == "哈哈，好吧。"
+    assert crosstalk.clean_line("37：我来了。", names=["37"]) == "我来了。"
+    assert crosstalk.clean_line("A：第一句。\nB：第二句。") == "第一句。"
+    assert crosstalk.clean_line("12:30 到楼下集合。") == "12:30 到楼下集合。"
+    truncated = crosstalk.clean_line("啊" * 100)
+    assert len(truncated) <= 49 and truncated.endswith("…")
+    assert crosstalk.clean_line("") == ""
+
+    text = crosstalk.transcript_text([("A", "一"), ("B", "二")])
+    assert "[A] 一" in text and "[B] 二" in text
+
+    msgs = persona.build_cross_talk_messages("A", ["B", "C"], "[B] 你好", lang="zh")
+    assert [m["role"] for m in msgs] == ["system", "user"]
+    assert "桌宠互聊" in msgs[0]["content"] and "B、C" in msgs[0]["content"]
+    assert "日常小事" in msgs[0]["content"] and "暴雨" in msgs[0]["content"]
+    assert "司辰" in msgs[0]["content"] and "前缀" in msgs[0]["content"]
+    assert "对话记录" in msgs[1]["content"] and "[B] 你好" in msgs[1]["content"]
+    en = persona.build_cross_talk_messages("A", ["B"], "", lang="en")
+    assert "cross-talk" in en[0]["content"].lower()
+    assert "everyday small talk" in en[0]["content"] and "Storm" in en[0]["content"]
+    assert "Timekeeper" in en[0]["content"] and "speaker prefixes" in en[0]["content"]
+    assert "speak first" in en[1]["content"]
+    assert persona.display_name({"name_zh": "中", "name_en": "En"}, "en") == "En"
+    assert persona.display_name(None, "zh", "fallback") == "fallback"
 
 
 def test_pet_roster() -> None:
@@ -240,6 +351,7 @@ def main() -> int:
     check("spider pure helpers", test_spider_pure_helpers)
     check("pet roster sanitizer", test_pet_roster)
     check("app config normalization", test_app_config_normalization)
+    check("cross-talk helpers", test_crosstalk_helpers)
 
     if failures:
         print(f"\n{len(failures)} check(s) failed.")

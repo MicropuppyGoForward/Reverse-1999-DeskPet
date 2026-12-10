@@ -16,6 +16,25 @@ paths:
 - Cancellation: every job must observe its `should_stop` callable / cancel flag
   and exit promptly; stop timers and disconnect signals before `wait()`.
 
+## Cross-talk
+
+- `CrossTalkManager` (main.py) drives pet-to-pet chats. Keep the eligibility
+  guards (udimo / sleeping / dragging / switching / running AI request) and the
+  30 s quiet gate from `crosstalk.is_eligible`; 2–4 lines, ≥2 visible pets.
+- AI lines are subtitle-only (`showSubtitleStream`); the canned fallback must go
+  through `play_sound` so it keeps voice + subtitles. Never append cross-talk
+  turns to `chat_history`.
+- Participants gather first via `start_walk(target_x, manual=True)` with a
+  temporary faster speed; always stop the walks and restore `walk_speed` on
+  cancel/finish before reusing the pet.
+- `crosstalk.clean_line` must stay the single output filter: first line only,
+  strip `A:`/`Name：` speaker prefixes (pass participant `names=`), quotes,
+  actions and parentheticals; keep the `[name] line` transcript format so the
+  model does not imitate colon prefixes. The prompt must keep the player
+  ("司辰"/Timekeeper) out of the chat and forbid addressing partners that way.
+- Qt-free logic (intervals, picking, planning, cleaning) belongs in
+  `crosstalk.py`; Qt scheduling/timers belong in `CrossTalkManager`.
+
 ## Process I/O
 
 - Console output on Chinese Windows is GBK; `main.py`/`panel.py` install a

@@ -939,6 +939,11 @@
             applyBodyTransform();
         };
 
+        // 只镜像朝向（不带动走路倾斜）；互聊集合时让站着的角色面向同伴
+        window.setFacing = function(dir) {
+            gaitSetFacing(dir < 0 ? -1 : 1);
+        };
+
         window.getGaitState = function() {
             return {
                 active: !!gait.active, dir: gait.dir || 1,

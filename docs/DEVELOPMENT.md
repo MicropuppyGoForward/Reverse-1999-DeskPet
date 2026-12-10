@@ -131,6 +131,49 @@ Layer scaling is per slot (`.spine-layer`); `#player-container` only carries the
 stage offset and walk lean. Do not resize the window or move the web view for
 any of these transitions.
 
+### Pet cross-talk (`crosstalk.py` + `CrossTalkManager`)
+
+When at least two pets are on screen, they occasionally chat with each other.
+
+- Frequency: `app_config.cross_talk` ∈ `off/low/normal/high` (default `low`),
+  edited in the panel settings tab. The panel is re-read before every check;
+  `off` stops conversations immediately and the scheduler keeps a 60 s idle
+  poll, so re-enabling applies without restarting the pet.
+- Participation: random 2–3 visible, idle pets (not sleeping/dragging/switching/
+  walking/udimo, no running AI request, no user interaction in the last 30 s),
+  2–4 lines, speakers rotate without repeating the same pet twice in a row.
+- Gathering: before the first line the participants walk toward the group
+  midpoint (targets spaced ~0.55× window width) via `start_walk(target_x,
+  manual=True)` with a temporarily faster `walk_speed` (`GATHER_SPEED = 120`),
+  capped at 12 s. If the group is already closer than the target spread, nobody
+  moves — they keep their positions instead of being pushed apart. Right before
+  the first line everyone turns toward the group center via `window.setFacing`
+  (mirror only, no walk lean). Cancel stops the walks and restores the speed.
+- Tone: the cross-talk prompt keeps replies on everyday small talk (weather,
+  food, rest, small observations) and forbids expanding grand world lore —
+  explicitly no "Storm"/setting events — while still allowing character habits
+  and identity to color the lines.
+- Output hygiene: the prompt states the player ("司辰"/Timekeeper) is not part of
+  the chat, so partners are addressed by name rather than with player-facing
+  titles, and forbids speaker prefixes / multi-speaker output. The transcript
+  uses `[name] line` formatting (not `name:`), and `crosstalk.clean_line` strips
+  `A:` / `Name：` prefixes (real participant names included), keeps only the
+  first line, drops quotes/actions/parentheticals and clamps to one sentence.
+- Content: each line is one request through `persona.build_cross_talk_messages`
+  (persona system prompt + a "you are chatting with <partners>" block + the
+  transcript so far). AI lines are subtitle-only — there is no TTS. When no API
+  key is configured or a request fails/times out (12 s per line, 90 s per
+  conversation), the remaining lines fall back to each pet's `idle_chats` voice
+  line via `play_sound(priority=10)`.
+- Display: `showSubtitleStream` per line (4–7 s from text length) plus a
+  `posture`/`giddy` gesture. Any interaction on any pet (click, double-click,
+  right-click, switch, close, chat) cancels the rest and hides the subtitles
+  (`DesktopPet._note_interaction`).
+- While busy, the per-pet idle chat / random actions / auto-walk are suppressed.
+  Cross-talk never writes `chat_history` and never touches the roster.
+- `crosstalk.py` holds the Qt-free logic (intervals, eligibility, participant
+  picking, line planning, duration, text cleaning); `tools/smoke.py` covers it.
+
 ## 7. Adding strings
 
 1. Add the key to both `STRINGS["zh"]` and `STRINGS["en"]` in `i18n.py`.

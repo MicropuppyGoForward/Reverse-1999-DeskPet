@@ -1659,6 +1659,18 @@ class PanelWindow(QMainWindow):
         self.combo_walk_effect.addItem(i18n.t("walk_effect_star"), "star")
         form_layout.addRow(i18n.t("settings_walk_effect") + ":", self.combo_walk_effect)
 
+        # 桌宠互聊：off / low / normal / high，同屏 ≥2 只时触发
+        self.combo_cross_talk = QComboBox()
+        self.combo_cross_talk.addItem(i18n.t("cross_talk_off"), "off")
+        self.combo_cross_talk.addItem(i18n.t("cross_talk_low"), "low")
+        self.combo_cross_talk.addItem(i18n.t("cross_talk_normal"), "normal")
+        self.combo_cross_talk.addItem(i18n.t("cross_talk_high"), "high")
+        form_layout.addRow(i18n.t("settings_cross_talk") + ":", self.combo_cross_talk)
+        cross_talk_hint = QLabel(i18n.t("cross_talk_hint"))
+        cross_talk_hint.setWordWrap(True)
+        cross_talk_hint.setStyleSheet("color: #888; font-size: 11px;")
+        form_layout.addRow("", cross_talk_hint)
+
         # 👇 新增：窗口大小设置
         self.spin_width = QSpinBox()
         self.spin_width.setRange(100, 1000)
@@ -1838,12 +1850,13 @@ class PanelWindow(QMainWindow):
         self.check_stream.setChecked(bool(cfg.get("stream", True)))
 
         app = i18n.load_app_config(DATA_DIR)
-        combo_defaults = {"walk_activity": "normal", "walk_effect": "dust"}
+        combo_defaults = {"walk_activity": "normal", "walk_effect": "dust", "cross_talk": "low"}
         for combo, key in ((self.combo_ui_lang, "ui_lang"),
                            (self.combo_voice_lang, "voice_lang"),
                            (self.combo_subtitle_lang, "subtitle_lang"),
                            (self.combo_walk, "walk_activity"),
-                           (self.combo_walk_effect, "walk_effect")):
+                           (self.combo_walk_effect, "walk_effect"),
+                           (self.combo_cross_talk, "cross_talk")):
             index = combo.findData(app.get(key) or combo_defaults.get(key, "zh"))
             if index >= 0:
                 combo.setCurrentIndex(index)
@@ -1891,6 +1904,7 @@ class PanelWindow(QMainWindow):
             "subtitle_lang": self.combo_subtitle_lang.currentData() or "zh",
             "walk_activity": self.combo_walk.currentData() or "normal",
             "walk_effect": self.combo_walk_effect.currentData() or "dust",
+            "cross_talk": self.combo_cross_talk.currentData() or "low",
         })
         i18n.save_app_config(DATA_DIR, app_cfg)
         api_key = ""
