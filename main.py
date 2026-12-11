@@ -633,6 +633,21 @@ def skill_animation_sequence(skill_id, available_animations, skills_data=None):
     return [anim for _num, anim in found]
 
 
+def room_action_pool(animations, move_prefixes=("walk", "run", "move", "march", "stroll")):
+    """荒原单击互动候选：click 加权，其余动作（含生日组合）等概率补充。"""
+    anims = [a for a in (animations or []) if isinstance(a, str)]
+    clicks = [n for n in anims if n.startswith("click")]
+    birthday = next((n for n in anims if n.startswith("idle_birthday")), "")
+    extras = [n for n in anims
+              if n not in clicks and n not in ("idle", "sleep")
+              and not n.startswith(move_prefixes)
+              and not n.startswith("idle_birthday")]
+    pool = clicks * 6 + extras
+    if birthday:
+        pool.append(birthday)
+    return pool
+
+
 # ================= 桌宠主窗口 =================
 class DesktopPet(QMainWindow):
     def __init__(self, manager=None, initial_char=None):
@@ -651,6 +666,7 @@ class DesktopPet(QMainWindow):
         self._page_udimo_pending = False
         self._animations_ready = False
         self._born_done = False
+        self._born_finished = False
         self._switch_token = 0
         self._switch_started_at = 0.0
         self._press_was_udimo = False
@@ -723,7 +739,7 @@ class DesktopPet(QMainWindow):
         self.walk_effect = self.app_config.get("walk_effect") or "dust"
         if self.walk_effect not in WALK_EFFECTS:
             self.walk_effect = "dust"
-        self.walk_speed = 55
+        self.walk_speed = 50
         self.is_walking = False
         self.walk_dir = 1
         self.walk_target_x = 0
@@ -750,6 +766,23 @@ class DesktopPet(QMainWindow):
         self.long_press_timer = QTimer(self)
         self.long_press_timer.setSingleShot(True)
         self.long_press_timer.timeout.connect(self.show_skill_board)
+
+        # 荒原/战斗双形态：两个模型常驻双槽，只做交叉淡化
+        self.room_info = None
+        self.room_animations = []
+        self._room_loaded = False
+        self._room_failed = False
+        self._room_loading = False
+        self._persona = "fight"
+        self._persona_wanted = "fight"
+        self._persona_callback = None
+        self._persona_ack_pending = False
+        self.persona_timer = QTimer(self)
+        self.persona_timer.setSingleShot(True)
+        self.persona_timer.timeout.connect(self._on_peace_timer)
+        self.room_load_timer = QTimer(self)
+        self.room_load_timer.setSingleShot(True)
+        self.room_load_timer.timeout.connect(self._room_load_timeout)
 
         self.tick_timer = QTimer(self)
         self.tick_timer.timeout.connect(self.update_idle_state)
@@ -891,7 +924,7 @@ class DesktopPet(QMainWindow):
         except Exception:
             pass
 
-        self.play_js("window.playAction('posture')")
+        self.play_action("posture")
         self.current_ai_text = "……"
         self.play_js(f"window.showSubtitleStream({json.dumps('……')}, 0)")
 
@@ -937,7 +970,7 @@ class DesktopPet(QMainWindow):
             return
         duration = max(4.0, min(14.0, len(reply) * 0.25))
         self.play_js(f"window.showSubtitleStream({json.dumps(reply)}, {duration})")
-        self.play_js("window.playAction('giddy')")
+        self.play_action("giddy")
 
         history = self.chat_history.setdefault(self._character_key(), [])
         if user_message:
@@ -995,6 +1028,7 @@ class DesktopPet(QMainWindow):
     def on_page_ready(self, title):
         if title == "READY":
             self.fetch_animations()
+            self._load_room_model()
         elif title == "UDIMO_READY":
             self.udimo_active = True
             self._page_udimo_pending = True
@@ -1003,6 +1037,7 @@ class DesktopPet(QMainWindow):
             self.udimo_active = False
             self._page_udimo_pending = False
             self._maybe_play_born()
+            self._load_room_model()
         elif title == "TRANSFORMED":
             if self.is_switching:
                 # 旧角色在切换途中完成的变身回执：不能打断切换状态机
@@ -1011,12 +1046,49 @@ class DesktopPet(QMainWindow):
             self._page_udimo_pending = False
             # 变身完成，网页已切到本体：同步本体的动作列表/技能盘数据
             self.fetch_animations()
+            self._load_room_model()
             # 变身的 born 动画由网页在换人瞬间起播，这里只补上 born 语音
             if not self._born_done:
                 self._born_done = True
                 self.play_action_voice("born")
             self.idle_seconds = 0
             self.next_walk_at = time.time() + random.uniform(20, 45)
+            self._schedule_peace_after_born()
+        elif title == "ROOM_READY":
+            if self.is_switching:
+                return
+            self._room_loaded = True
+            self._room_loading = False
+            self.room_load_timer.stop()
+            self._fetch_room_animations()
+            if self._persona_wanted == "room":
+                self._enter_peace_persona()
+        elif title == "ROOM_FAILED":
+            if self.is_switching:
+                return
+            self._room_loaded = False
+            self._room_failed = True
+            self._room_loading = False
+            self.room_load_timer.stop()
+            self._persona = "fight"
+            self._persona_wanted = "fight"
+            print("⚠️ 荒原模型加载失败，保持战斗模型")
+        elif title == "BORN_DONE":
+            self._on_born_finished()
+        elif title.startswith("PERSONA_READY:"):
+            if self.is_switching:
+                return
+            name = title.split(":", 1)[1].strip()
+            if name not in ("room", "fight"):
+                return
+            self._persona = name
+            if name != self._persona_wanted:
+                # 过渡中又排了新的目标：只更新当前形态，等匹配的回执再执行回调
+                return
+            self._persona_ack_pending = False
+            cb, self._persona_callback = self._persona_callback, None
+            if callable(cb):
+                cb()
         elif title == "PRELOAD_READY":
             token = self._switch_token
             delay = max(0, 700 - int((time.time() - self._switch_started_at) * 1000))
@@ -1056,6 +1128,11 @@ class DesktopPet(QMainWindow):
         if opened == self._board_open:
             return
         self._board_open = opened
+        if opened:
+            self.persona_timer.stop()
+            self._request_persona("fight")
+        else:
+            self._schedule_room_return(1.2)
         self._apply_window_mask()
 
     def set_stage_expanded(self, expanded):
@@ -1173,6 +1250,7 @@ class DesktopPet(QMainWindow):
                               else (sorted(atlases)[0] if atlases else ""))
 
         udimo = self._resolve_udimo(char_name, char_dir)
+        self.room_info = self._resolve_room(char_name, char_dir)
         self._begin_character_session(udimo)
         if skel_file and atlas_file:
             skel_url = f"characters/{char_name}/{skel_file}"
@@ -1304,12 +1382,175 @@ class DesktopPet(QMainWindow):
             "atlas": f"characters/{char_name}/{atlas}",
         }
 
+    def _resolve_room(self, char_name, char_dir):
+        """从 config.json 的 room 字段解析荒原模型；开关关闭或文件缺失时返回 None。"""
+        if str(self.app_config.get("room_persona") or "on").strip().lower() == "off":
+            return None
+        info = self.char_config.get("room")
+        if not isinstance(info, dict) or info.get("enabled") is False:
+            return None
+        rid = self._safe_udimo_id(info.get("id"))
+        if not rid:
+            return None
+        skel = str(info.get("skel") or "").replace("\\", "/")
+        atlas = str(info.get("atlas") or "").replace("\\", "/")
+        for rel in (skel, atlas):
+            norm = os.path.normpath(rel).replace("\\", "/")
+            if not norm or norm.startswith("../") or os.path.isabs(norm):
+                return None
+        if not (os.path.isfile(os.path.join(char_dir, skel))
+                and os.path.isfile(os.path.join(char_dir, atlas))):
+            return None
+        try:
+            time_scale = float(info.get("time_scale") or 1.0)
+        except Exception:
+            time_scale = 1.0
+        return {
+            "id": rid,
+            "skel": f"characters/{char_name}/{skel}",
+            "atlas": f"characters/{char_name}/{atlas}",
+            "time_scale": max(0.5, min(3.0, time_scale)),
+        }
+
+    ROOM_ACTION_MAP = {
+        "idle": "idle", "sleep": "sleep", "hit": "hit",
+        "posture": "click", "giddy": "click",
+        "born": "idle", "victory": "idle", "die": "hit", "freeze": "idle",
+    }
+
+    def _load_room_model(self):
+        """请网页把荒原模型预载到另一槽（真正切换由 setPersona 完成）。"""
+        if (not self.room_info or self._room_loaded or self._room_failed
+                or self._room_loading or self._in_udimo_mode or self.is_switching):
+            return
+        payload = {
+            "skel": self.room_info["skel"],
+            "atlas": self.room_info["atlas"],
+            "timeScale": self.room_info.get("time_scale", 1.0),
+        }
+        self.play_js(f"window.loadRoom({json.dumps(payload)})")
+        self._room_loading = True
+        self.room_load_timer.start(12000)
+
+    def _room_load_timeout(self):
+        if self._room_loaded or not self.room_info:
+            return
+        self._room_loading = False
+        self._room_failed = True
+        print("⚠️ 荒原模型加载超时，保持战斗模型")
+
+    def _fetch_room_animations(self):
+        self.web_view.page().runJavaScript(
+            "JSON.stringify(window.roomAnimations || [])", self._on_room_animations)
+
+    def _on_room_animations(self, result):
+        try:
+            anims = json.loads(result or "[]")
+        except Exception:
+            anims = []
+        self.room_animations = [a for a in anims if isinstance(a, str)]
+        if self._persona_wanted == "room":
+            self._enter_peace_persona()
+
+    def _request_persona(self, name, then=None):
+        """请求切换形态；收到 PERSONA_READY 回执后再执行 then。"""
+        if name not in ("room", "fight"):
+            return
+        self._persona_wanted = name
+        if name == "fight":
+            self.persona_timer.stop()
+        if then is not None:
+            self._persona_callback = then
+        if name == "room" and not self._room_loaded:
+            return
+        if self._in_udimo_mode or self.is_switching:
+            return
+        if self._persona == name and not self._persona_ack_pending:
+            cb, self._persona_callback = self._persona_callback, None
+            if callable(cb):
+                cb()
+            return
+        self._persona_ack_pending = True
+        self.play_js(f"window.setPersona({json.dumps(name)})")
+        QTimer.singleShot(1600, lambda: self._persona_timeout(name))
+
+    def _persona_timeout(self, name):
+        if self._persona_wanted != name:
+            return
+        if self._persona == name and not self._persona_ack_pending:
+            return
+        print(f"⚠️ 形态切换无回执（{name}），按当前形态继续")
+        self._persona = name
+        self._persona_ack_pending = False
+        cb, self._persona_callback = self._persona_callback, None
+        if callable(cb):
+            cb()
+
+    def _on_peace_timer(self):
+        # 兜底计时器到点：即使没收到 BORN_DONE 也不再无限等待
+        self._born_finished = True
+        self._enter_peace_persona()
+
+    def _enter_peace_persona(self):
+        if self._persona_wanted != "room":
+            return
+        if self._in_udimo_mode or self.is_switching:
+            return
+        if self._born_done and not self._born_finished:
+            # 本体 born 还没播完（尤提姆变身/首次登场），先留在战斗模型
+            return
+        if self.is_walking or getattr(self, "_board_open", False):
+            # 走动/技能盘结束后再回荒原（stop_walk / 关盘会重新触发）
+            self._persona_wanted = "room"
+            return
+        if not self._room_loaded:
+            return
+        self._request_persona("room")
+
+    def _on_born_finished(self):
+        """网页报告本体 born 播完：稍作停留再切荒原。"""
+        if self.is_switching or self._in_udimo_mode:
+            return
+        self._born_finished = True
+        if self._persona_wanted != "room" or not self._room_loaded:
+            return
+        if getattr(self, "_board_open", False):
+            return
+        self.persona_timer.start(350)
+
+    def _schedule_room_return(self, seconds=1.2):
+        if not self._room_loaded or self._in_udimo_mode:
+            return
+        self._persona_wanted = "room"
+        if getattr(self, "_board_open", False):
+            return
+        self.persona_timer.start(int(max(0.2, seconds) * 1000))
+
+    def _schedule_peace_after_born(self):
+        if self.room_info:
+            self._persona_wanted = "room"
+            # BORN_DONE 通常先到；这个兜底值要长于任何 born 剪辑
+            self.persona_timer.start(4500)
+
     def _begin_character_session(self, udimo):
         self.udimo_active = False
         self._page_udimo_pending = bool(udimo)
         self._animations_ready = False
         self._born_done = False
+        self._born_finished = False
         self.idle_seconds = 0
+        self.room_animations = []
+        self._room_loaded = False
+        self._room_failed = False
+        self._room_loading = False
+        self._persona = "fight"
+        self._persona_wanted = "fight"
+        self._persona_callback = None
+        self._persona_ack_pending = False
+        for timer in (getattr(self, "persona_timer", None),
+                      getattr(self, "room_load_timer", None)):
+            if timer is not None:
+                timer.stop()
 
     @property
     def _in_udimo_mode(self):
@@ -1354,8 +1595,9 @@ class DesktopPet(QMainWindow):
         if self._born_done or not self._animations_ready or self._in_udimo_mode:
             return
         self._born_done = True
-        self.play_js("window.playAction('born')")
+        self.play_action("born")
         self.play_action_voice("born")
+        self._schedule_peace_after_born()
 
     def _udimo_interact(self):
         """尤提姆阶段收到任意互动：jump 后变回本体。"""
@@ -1382,8 +1624,14 @@ class DesktopPet(QMainWindow):
                     self.build_skills_data()
                     self._animations_ready = True
                     self.is_switching = False
+                    if "born" not in self.available_animations:
+                        # 该模型没有出生动画：不必等 BORN_DONE，可直接回荒原
+                        self._born_finished = True
+                        if self._persona_wanted == "room":
+                            self._enter_peace_persona()
                     states = "、".join(self.character_states) or "无"
                     print(f"✅ 成功同步动作列表！共 {len(anims)} 个动作；可切换形态：{states}")
+                    self._load_room_model()
                     # 尤提姆阶段先保持静默，变身完成后再补 born
                     self._maybe_play_born()
                     return
@@ -1395,6 +1643,7 @@ class DesktopPet(QMainWindow):
         self._animations_ready = True
         self.is_switching = False
         print("⚠️ 网页未返回有效动作，使用兜底动作列表")
+        self._load_room_model()
         self._maybe_play_born()
 
     def build_skills_data(self):
@@ -1490,10 +1739,45 @@ class DesktopPet(QMainWindow):
                         return candidate
         return action
 
+    ROOM_MOVE_PREFIXES = ("walk", "run", "move", "march", "stroll")
+
+    def _pick_room_action(self):
+        pool = room_action_pool(self.room_animations, self.ROOM_MOVE_PREFIXES)
+        return random.choice(pool) if pool else "idle"
+
+    def _run_combat(self, callback):
+        """在战斗形态执行一个动作（必要时先切换到战斗模型）。"""
+        if self._room_loaded and self._persona != "fight":
+            self._request_persona("fight", then=callback)
+        else:
+            callback()
+
+    def _play_combat_action(self, name):
+        def run():
+            self.play_action(name)
+            self._schedule_room_return(2.8)
+        self._run_combat(run)
+
+    def _play_room_action(self, name):
+        def run():
+            self.play_action(name)
+        if self._room_loaded and self._persona != "room":
+            self._request_persona("room", then=run)
+        else:
+            run()
+
     def play_action(self, action):
         if self._in_udimo_mode:
             return
-        self.play_js(f"window.playAction({json.dumps(self._resolve_anim(action))})")
+        anim = self._resolve_anim(action)
+        if (self._persona == "room" and self._room_loaded
+                and not action.startswith(("skill", "unique"))):
+            if action in self.room_animations:
+                anim = action
+            else:
+                mapped = self.ROOM_ACTION_MAP.get(action, "idle")
+                anim = mapped if mapped in self.room_animations else "idle"
+        self.play_js(f"window.playAction({json.dumps(anim)})")
 
     def enter_state(self, state, duration=60, play_idle=True):
         if self._in_udimo_mode or state not in self.character_states:
@@ -1614,7 +1898,7 @@ class DesktopPet(QMainWindow):
         voice = self.pick_idle_chat_line()
         if voice and random.random() < 0.4:
             self.play_sound(os.path.splitext(voice)[0], priority=10)  # 闲聊最低，不抢任何语音
-            self.play_js("window.playAction('posture')")
+            self.play_action("posture")
 
     def show_skill_board(self):
         if self._in_udimo_mode:
@@ -1623,6 +1907,7 @@ class DesktopPet(QMainWindow):
             return
         if self.is_sleeping or self.is_switching: return
         self.stop_walk("skill_board")
+        self._request_persona("fight")
         self.wake_up()
         self.long_press_triggered = True
         self.play_action_voice("pre_battle", force=True, priority=30) # 👈 强制打断
@@ -1632,6 +1917,13 @@ class DesktopPet(QMainWindow):
 
     def execute_skill_from_board(self, skill_id):
         if self._in_udimo_mode:
+            return
+        if self._room_loaded and (self._persona != "fight"
+                                  or self._persona_wanted != "fight"
+                                  or self._persona_ack_pending):
+            # 已切回荒原、或正处于形态过渡中：先确保战斗形态回执再播技能
+            self._request_persona(
+                "fight", then=lambda sid=skill_id: self.execute_skill_from_board(sid))
             return
         print(f"【UI】释放技能: {skill_id}")
 
@@ -1734,17 +2026,28 @@ class DesktopPet(QMainWindow):
             return
         self.action_cooldown = max(3, len(seq_list) * 1.5)
         self.play_js(f"window.playComboList({json.dumps(seq_list)})")
+        self._schedule_room_return(max(3, len(seq_list) * 1.5) + 0.8)
 
     def switch_character(self, new_char):
         if new_char == self.current_char or self.is_switching: return
         self._note_interaction()
         self.stop_walk("switch")
         self.is_switching = True
+        self.persona_timer.stop()
+        self.room_load_timer.stop()
+        self._room_loaded = False
+        self._room_failed = False
+        self._room_loading = False
+        self._persona = "fight"
+        self._persona_wanted = "fight"
+        self._persona_callback = None
+        self._persona_ack_pending = False
+        self.play_js("window.disposeRoom()")
         self.wake_up()
         pygame.mixer.stop()
         # 旧页面不整页重载：旧角色先道别，新模型在后台预载后淡入
         if not self._in_udimo_mode and "giddy" in self.available_animations:
-            self.play_js("window.playAction('giddy')")
+            self.play_action("giddy")
         self.load_character(new_char, reload_page=False)
         if self._manager is not None:
             self._manager.save_roster()
@@ -1915,7 +2218,8 @@ class DesktopPet(QMainWindow):
         self.action_cooldown = max(self.action_cooldown, 2.0)
         cadence = max(2.2, min(3.2, 1.8 + self.walk_speed / 120.0))
         payload = {"direction": self.walk_dir, "speed": self.walk_speed,
-                   "cadence": cadence, "effect": self.walk_effect}
+                   "cadence": cadence, "effect": self.walk_effect,
+                   "walkTimeScale": (self.room_info or {}).get("time_scale", 1.0)}
         self.play_js(f"if (window.startGait) window.startGait({json.dumps(payload)})")
         self.walk_timer.start()
         return True
@@ -1941,6 +2245,8 @@ class DesktopPet(QMainWindow):
         if reason == "edge":
             self.walk_dir = -self.walk_dir
             self.play_js(f"if (window.setGaitDirection) window.setGaitDirection({self.walk_dir})")
+        if self._persona_wanted == "room":
+            QTimer.singleShot(180, self._enter_peace_persona)
 
     def _walk_tick(self):
         if not self.is_walking:
@@ -2035,9 +2341,10 @@ class DesktopPet(QMainWindow):
         if self.maybe_walk():
             return
         self.idle_seconds = self.idle_seconds // 2
+        room_mode = self._persona == "room" and self._room_loaded
 
         # 小概率随机切换角色形态，让 idle 动作在 special/channel 间自然变化
-        if self.character_states:
+        if self.character_states and not room_mode:
             roll = random.random()
             if not self.current_state and roll < 0.06:
                 self.enter_state(random.choice(list(self.character_states)))
@@ -2050,6 +2357,10 @@ class DesktopPet(QMainWindow):
         if random.random() < 0.15 and self.skills_data:
             skill = random.choice(self.skills_data)
             self.execute_skill_from_board(skill["id"])
+            return
+
+        if room_mode:
+            self.play_action(self._pick_room_action())
             return
 
         # 🎯 核心改进：动态生成安全的小动作池
@@ -2144,7 +2455,7 @@ class DesktopPet(QMainWindow):
                     elif self.max_fall_speed > 42 and self.falltimes > 1:
                         # 极高高度：重重摔下（受击）
                         action = "hit"
-                        self.play_js(f"window.playAction('{action}')")
+                        self.play_action(action)
                         self.play_action_voice(action, force=True)
                         self.action_cooldown = 2.0
 
@@ -2157,7 +2468,7 @@ class DesktopPet(QMainWindow):
                     else:
                         # 极低高度：愣住/僵住（动静最小）
                         action = "freeze"
-                        self.play_js(f"window.playAction('{action}')")
+                        self.play_action(action)
                         self.play_action_voice(action, force=True)
                         self.action_cooldown = 1.0
 
@@ -2181,10 +2492,15 @@ class DesktopPet(QMainWindow):
             if (not self.is_dragging and not self.long_press_triggered
                     and not self._in_udimo_mode and not was_udimo):
                 # 普通点击（唤醒尤提姆的那次点击不追加动作）
-                action = random.choice(["posture", "giddy"])
+                if self._room_loaded and self._persona == "room":
+                    action = self._pick_room_action()
+                    voice = "posture"
+                else:
+                    action = random.choice(["posture", "giddy"])
+                    voice = action
                 self.action_cooldown = 2.5
-                self.play_action_voice(action, force=True)  # 👈 强制打断
-                self.play_js(f"window.playAction('{action}')")
+                self.play_action_voice(voice, force=True)  # 👈 强制打断
+                self.play_action(action)
             elif self.is_dragging:
                 # 拖拽松手
                 screen = QApplication.screenAt(self.frameGeometry().center())
@@ -2339,24 +2655,43 @@ class DesktopPet(QMainWindow):
 
         menu.addSeparator()
 
-        # 2. 播放动作（包含普通动作和连招）
+        # 2. 播放动作（荒原/战斗分组，包含普通动作和连招）
         if self.available_animations:
             anim_menu = menu.addMenu(i18n.t("menu_actions"))
 
             uniques = sorted([a for a in self.available_animations if a.startswith("unique")],
                              key=lambda x: [int(c) if c.isdigit() else c for c in re.split(r'(\d+)', x)])
             other_anims = [a for a in self.available_animations if a not in uniques]
+            has_room = self._room_loaded and bool(self.room_animations)
+
+            if has_room:
+                room_menu = anim_menu.addMenu(i18n.t("menu_actions_room"))
+                for a in self.room_animations:
+                    if a in ("walk", "sleep"):
+                        continue
+                    act = QAction(a, self)
+                    act.triggered.connect(lambda checked, name=a: self._play_room_action(name))
+                    room_menu.addAction(act)
+                target = anim_menu.addMenu(i18n.t("menu_actions_fight"))
+            else:
+                target = anim_menu
 
             for a in other_anims:
                 act = QAction(a, self)
-                act.triggered.connect(lambda checked, name=a: self.play_action(name))
-                anim_menu.addAction(act)
+                if has_room:
+                    act.triggered.connect(lambda checked, name=a: self._play_combat_action(name))
+                else:
+                    act.triggered.connect(lambda checked, name=a: self.play_action(name))
+                target.addAction(act)
 
             if uniques:
-                anim_menu.addSeparator()
+                target.addSeparator()
                 combo_act = QAction(f"🔥 {i18n.t('menu_play')} ({len(uniques)})", self)
-                combo_act.triggered.connect(lambda: self.play_sequence(uniques))
-                anim_menu.addAction(combo_act)
+                if has_room:
+                    combo_act.triggered.connect(lambda: self._run_combat(lambda: self.play_sequence(uniques)))
+                else:
+                    combo_act.triggered.connect(lambda: self.play_sequence(uniques))
+                target.addAction(combo_act)
 
         # 2.5 切换角色形态（special / channel …）
         if self.character_states:
@@ -2366,11 +2701,11 @@ class DesktopPet(QMainWindow):
                 act = QAction(label, self)
                 act.setCheckable(True)
                 act.setChecked(state == self.current_state)
-                act.triggered.connect(lambda checked, s=state: self.enter_state(s))
+                act.triggered.connect(lambda checked, s=state: self._run_combat(lambda s=s: self.enter_state(s)))
                 state_menu.addAction(act)
             if self.current_state:
                 back_act = QAction(i18n.t("menu_state_off"), self)
-                back_act.triggered.connect(self.leave_state)
+                back_act.triggered.connect(lambda: self._run_combat(self.leave_state))
                 state_menu.addAction(back_act)
 
         # 2.6 散步（手动）
@@ -2680,7 +3015,7 @@ class CrossTalkManager:
         gesture = "giddy" if self.rng.random() < 0.5 else "posture"
         try:
             speaker.play_js(f"window.showSubtitleStream({json.dumps(text)}, {self._line_dur})")
-            speaker.play_js(f"window.playAction('{gesture}')")
+            speaker.play_action(gesture)
         except Exception:
             pass
 
@@ -2705,7 +3040,7 @@ class CrossTalkManager:
             if line:
                 played = speaker.play_sound(os.path.splitext(line)[0], priority=10)
                 if played:
-                    speaker.play_js("window.playAction('posture')")
+                    speaker.play_action("posture")
         except Exception:
             played = False
         if played:

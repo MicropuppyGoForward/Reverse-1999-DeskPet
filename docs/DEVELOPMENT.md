@@ -174,6 +174,45 @@ When at least two pets are on screen, they occasionally chat with each other.
 - `crosstalk.py` holds the Qt-free logic (intervals, eligibility, participant
   picking, line planning, duration, text cleaning); `tools/smoke.py` covers it.
 
+### Wilderness (room) model and personas
+
+- Optional `characters/<slug>/room/` holds the community-unpacked wilderness Spine
+  model (`*_room.skel`, atlas, png). `config.json.room` is
+  `{id, skel, atlas, time_scale?}`; a missing file, `"enabled": false`, or the
+  global `app_config.room_persona == "off"` turns the feature off.
+- Install tries a best-effort fetch from `myssal/Reverse-1999-CN-Asset`
+  (`spider.supplement_room`: `mappings/ArcanistMap.json` → `roles/<dir>` → raw
+  skel/atlas/png). Failures only log `[ROOM]` lines and never gate install.
+  Backfill with the 🌿 button in the character detail dialog, the home-screen
+  「🌿 批量补充荒原模型」 button (`BatchRoomJob`), or
+  `python spider.py --room-only <base>`.
+- Runtime keeps two players in the existing two stage layers (no third WebGL
+  context): peace persona = room model (`idle`/`click`/`hit`/`sleep` + real
+  `walk` clip), combat persona = the current fight model. Long-press skill board
+  crossfades to fight; board close or skill cooldown returns to peace.
+  Click/random interactions draw from all non-locomotion room clips (click
+  variants weighted ×6); `idle_birthday_up` is merged with
+  `idle_birthday_loop` into one interaction (up once, then loop until the next
+  action). Persona switches clear tracks and restore the setup pose first, so a
+  model paused mid-`born` cannot flash a stale pose during the crossfade.
+- Stage messages: Qt → `window.loadRoom`, `window.setPersona`,
+  `window.disposeRoom`; JS reports `ROOM_READY` / `ROOM_FAILED` /
+  `PERSONA_READY:room|fight` through `document.title`. After the fight model's
+  `born` finishes (or when the character has no `born`), JS reports
+  `BORN_DONE`; Qt keeps the fight persona until then before fading to the room
+  model (4500 ms fallback), so the udimo jump → born → wilderness order stays
+  natural. A `setPersona` request arriving during the 300 ms crossfade is queued
+  in JS and runs after the current fade; Qt only executes the pending persona
+  callback when `PERSONA_READY` matches `_persona_wanted` (with
+  `_persona_ack_pending` preventing stale-ack shortcuts), so skills requested
+  mid-transition still land on the fight model.
+  `window.availableAnimations` stays the fight list; room actions live in
+  `window.roomAnimations`.
+- Walking loops the room `walk` clip when available (`walkTimeScale` from
+  `room.time_scale`); the lifecycle `complete` event of a looping clip must not
+  be treated as “finished”. Procedural gait remains the fallback. Character
+  switches dispose the room player and reload it after `READY`.
+
 ## 7. Adding strings
 
 1. Add the key to both `STRINGS["zh"]` and `STRINGS["en"]` in `i18n.py`.
@@ -193,6 +232,7 @@ When at least two pets are on screen, they occasionally chat with each other.
 | Port 8000 already in use | Another pet instance is running; close its pets (pet right-click → close, or tray → close all) — quitting the panel is the real exit. |
 | `python panel.py` exits immediately | Another panel instance owns the IPC name `Reverse1999PetPanel_IPC`; close the old one. |
 | No born/click voice for one character | Old `config.json` may miss that `action_sounds` category while `sounds/<lang>/<category>_1.ogg` exists; `play_action_voice` now falls back to the numbered file. If the files are absent too, run 🌐 sync voices. |
+| Wilderness model never appears | Check the install log for `[ROOM]` lines: the community repo may be unreachable or the character may be missing from the index. Use the detail dialog 🌿 button or `python spider.py --room-only <base>`; `room_persona` must be `on`. |
 | Voice plays but no subtitle | Skin `subtitles.json` may lack entries for voice files shared from the default skin. `load_character` now merges the base skin's subtitles for missing keys; install/sync also merges them into the skin. |
 | Offscreen check crashes on GLES | Expected; offscreen cannot render WebGL. Use the pure checks only. |
 | `build.bat` garbled commands | File was saved as UTF-8/LF; restore ASCII + CRLF. |

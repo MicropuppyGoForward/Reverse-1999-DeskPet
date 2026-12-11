@@ -53,6 +53,7 @@
             transition: opacity 0.28s ease;
         }
         .spine-layer.active, .spine-layer.fading-in { visibility: visible; }
+        .spine-layer.top { z-index: 2; }
         /* 走动时的脚下影子与扬尘 */
         #gait-shadow {
             position: absolute; left: 50%; bottom: 1px;
@@ -156,6 +157,17 @@
         let udimoPhase = "idle";        // idle | waiting | jumping
         let udimoFailed = false;
         let switchState = null;
+        // 荒原（room）形态：与战斗模型分居两槽，只交叉淡化，不新增第三层
+        let roomState = "none";         // none | loading | ready | failed
+        let roomInfo = null;            // {skel, atlas, timeScale}
+        let roomKey = null;             // 荒原模型所在槽位
+        let roomRequested = false;      // 忙碌时排队加载
+        let persona = "fight";          // fight | room
+        let personaSwitching = false;
+        let personaPending = null;      // 过渡中排队的目标形态（最后一次请求生效）
+        let roomAnimations = [];
+        let roomIdleLoop = "";          // 生日等“进入一次、随后常驻循环”的荒原动作
+        window.roomAnimations = [];
         // 本体模型来源：尤提姆槽位丢失本体时用于补载（启动参数或切换 payload）
         let chibiSource = null;
         // 尤提姆 jump 完成事件的看门狗：完成事件丢失时强制变身，避免锁死在尤提姆
@@ -183,6 +195,21 @@
             inst.skeleton.y = -550;
         }
 
+        // 切形态前清掉上一形态残留：循环动画每轮都会触发 complete，
+        // 暂停时骨骼可能停在半截姿态（如 born 中段），不清空会在下一形态首帧闪现。
+        function resetSkeletonState(inst) {
+            try {
+                if (inst.animationState) inst.animationState.clearTracks();
+            } catch (e) {}
+            try {
+                if (inst.skeleton) {
+                    inst.skeleton.setToSetupPose();
+                    if (inst.skeleton.updateWorldTransform) inst.skeleton.updateWorldTransform();
+                }
+            } catch (e) {}
+            skeletonPose(inst);
+        }
+
         function animationsOf(inst) {
             try {
                 if (inst.skeleton && inst.skeleton.data) {
@@ -202,7 +229,7 @@
             }
             if (layer) {
                 layer.innerHTML = "";
-                layer.classList.remove("active", "fading-in");
+                layer.classList.remove("active", "fading-in", "top");
                 layer.style.opacity = "";
                 layer.style.transform = "";
             }
@@ -213,8 +240,18 @@
                 complete: function (trackEntry) {
                     const name = trackEntry.animation ? trackEntry.animation.name : "";
                     if (stagePlayers[activeLayer] !== inst) return;
+                    // 循环播放的走路剪辑每轮都会 complete，不能借此切回待机
+                    if (gait.active && gait.clip && name === gait.clip) return;
                     const slot = stageSlots[key];
                     const kind = slot ? slot.kind : "chibi";
+                    if (kind === "room") {
+                        // 生日：先播一次 up，再常驻 loop，直到下一个动作打断
+                        if (name === "idle_birthday_up" && roomIdleLoop) {
+                            safeSetAnimation(inst, roomIdleLoop, true);
+                            return;
+                        }
+                        if (name === roomIdleLoop) return;
+                    }
                     if (kind === "udimo") {
                         if (name === "born") {
                             safeSetAnimation(inst, "idle", true);
@@ -223,13 +260,20 @@
                         }
                         return;
                     }
+                    if (!switchState && kind === "chibi" && name === "born") {
+                        // 通知 Qt：本体出生播完，可以结束尤提姆变身后的等待
+                        document.title = "BORN_DONE";
+                    }
                     if (actionQueue.length > 0) {
                         playNextInQueue();
-                    } else if (name !== idleAnimation && name !== "sleep") {
-                        isPlaying = false;
-                        safeSetAnimation(inst, idleAnimation, true);
-                    } else if (name === "sleep") {
-                        safeSetAnimation(inst, "sleep", true);
+                    } else {
+                        const idleName = kind === "room" ? "idle" : idleAnimation;
+                        if (name !== idleName && name !== "sleep") {
+                            isPlaying = false;
+                            safeSetAnimation(inst, idleName, true);
+                        } else if (name === "sleep") {
+                            safeSetAnimation(inst, "sleep", true);
+                        }
                     }
                 }
             });
@@ -271,6 +315,11 @@
                     if (!stageSlots[key] || stageSlots[key].token !== myToken) return;
                     console.error("❌ 模型加载失败:", message);
                     stageSlots[key].failed = true;
+                    if (opts.kind === "room") {
+                        roomState = "failed";
+                        roomKey = null;
+                        document.title = "ROOM_FAILED";
+                    }
                     if (opts.onError) opts.onError();
                 },
 
@@ -286,6 +335,26 @@
                     slotNow.animations = animationsOf(inst);
                     skeletonPose(inst);
                     attachLifecycle(key, inst);
+                    if (opts.kind === "room") {
+                        // 荒原模型只进备用槽，绝不覆盖战斗动画表 / 不触发 READY
+                        roomAnimations = slotNow.animations.slice();
+                        window.roomAnimations = roomAnimations;
+                        roomKey = key;
+                        roomState = "ready";
+                        if (opts.roomTimeScale) {
+                            roomInfo = roomInfo || {};
+                            roomInfo.timeScale = opts.roomTimeScale;
+                        }
+                        if (opts.preload) {
+                            inst.pause();
+                            safeSetAnimation(inst, "idle", true);
+                            inst.stopRendering();
+                        }
+                        console.log("✅ 荒原模型加载成功，动作列表:", slotNow.animations);
+                        document.title = "ROOM_READY";
+                        if (onReady) onReady(inst);
+                        return;
+                    }
                     if (opts.kind === "chibi") {
                         window.availableAnimations = slotNow.animations;
                     }
@@ -437,6 +506,7 @@
                 safeSetAnimation(inst, idleAnimation, true);
             }
             disposePlayer(udimoKey);
+            drainRoomRequest();
             document.title = "TRANSFORMED";
         }
 
@@ -464,6 +534,7 @@
                 inst.play();
                 safeSetAnimation(inst, "idle", true);
             }
+            drainRoomRequest();
             document.title = "UDIMO_FAILED";
         }
 
@@ -494,6 +565,8 @@
                 document.title = "PRELOAD_ERROR";
                 return;
             }
+            // 新角色接管后荒原模型必须重新加载，先释放旧槽位
+            disposeRoom();
             // 取消尚未完成的尤提姆变身，旧角色保持待机直到淡出
             if (stageMode === "udimo") {
                 udimoPhase = "idle";
@@ -597,6 +670,161 @@
                     document.title = "READY";
                 }
                 switchState = null;
+                drainRoomRequest();
+            }, 300);
+            return true;
+        };
+
+        // ================= 荒原 / 战斗双形态 =================
+        function personaAnimations() {
+            return persona === "room" ? roomAnimations : (window.availableAnimations || []);
+        }
+
+        function disposeRoom() {
+            if (persona === "room" && roomKey) {
+                // 先把战斗模型直接亮出来，避免预载新角色时整只消失
+                const fightKey = otherLayer(roomKey);
+                const fightInst = stagePlayers[fightKey];
+                if (fightInst) {
+                    stageLayers[fightKey].classList.add("active");
+                    stageLayers[fightKey].style.opacity = "";
+                    activeLayer = fightKey;
+                    petPlayer = fightInst;
+                    window.petPlayer = fightInst;
+                    try {
+                        resetSkeletonState(fightInst);
+                        fightInst.startRendering();
+                        fightInst.play();
+                        safeSetAnimation(fightInst, idleAnimation, true);
+                    } catch (e) {}
+                }
+                persona = "fight";
+            }
+            if (roomKey) disposePlayer(roomKey);
+            roomKey = null;
+            roomState = "none";
+            roomRequested = false;
+            roomInfo = null;
+            roomAnimations = [];
+            roomIdleLoop = "";
+            personaPending = null;
+            window.roomAnimations = [];
+        }
+        window.disposeRoom = disposeRoom;
+
+        function drainRoomRequest() {
+            if (!roomRequested || !roomInfo) return;
+            if (stageMode === "udimo" || switchState) return;
+            const payload = roomInfo;
+            roomRequested = false;
+            window.loadRoom(payload);
+        }
+
+        window.loadRoom = function (payload) {
+            if (!payload || !payload.skel || !payload.atlas) {
+                document.title = "ROOM_FAILED";
+                return false;
+            }
+            roomInfo = payload;
+            if (stageMode === "udimo" || switchState || personaSwitching) {
+                roomRequested = true;
+                return true;
+            }
+            if (roomState === "ready" && roomKey && stagePlayers[roomKey]) {
+                roomRequested = false;
+                document.title = "ROOM_READY";
+                return true;
+            }
+            const key = otherLayer(activeLayer);
+            const slot = stageSlots[key];
+            if (slot && slot.preload && !slot.ready) {
+                // 槽位正被下一次角色切换占用，等切换完成再加载
+                roomRequested = true;
+                return true;
+            }
+            roomState = "loading";
+            roomRequested = false;
+            createPlayer(key, {
+                kind: "room",
+                skel: payload.skel,
+                atlas: payload.atlas,
+                scale: payload.scale || baseScale,
+                preload: true,
+                roomTimeScale: payload.timeScale,
+            });
+            return true;
+        };
+
+        window.setPersona = function (name) {
+            name = name === "room" ? "room" : "fight";
+            if (stageMode === "udimo" || switchState) return false;
+            if (personaSwitching) {
+                // 淡入淡出期间收到新目标：排队，当前过渡结束后自动接着切
+                personaPending = name;
+                return true;
+            }
+            if (name === "fight" && !roomKey) {
+                persona = "fight";
+                document.title = "PERSONA_READY:fight";
+                return true;
+            }
+            if (name === "room" && (roomState !== "ready" || !roomKey || !stagePlayers[roomKey])) {
+                return false;
+            }
+            if (persona === name) {
+                document.title = "PERSONA_READY:" + name;
+                return true;
+            }
+            const targetKey = name === "room" ? roomKey : otherLayer(roomKey);
+            const targetInst = stagePlayers[targetKey];
+            if (!targetInst || !stageSlots[targetKey] || !stageSlots[targetKey].ready) return false;
+            // 目标模型可能停在上次暂停时的半截动作（如 born 中段），先归位并
+            // 同步重绘一帧待机，否则淡入首帧会露出 canvas 里的旧姿态。
+            resetSkeletonState(targetInst);
+            roomIdleLoop = "";
+            safeSetAnimation(targetInst, name === "room" ? "idle" : idleAnimation, true);
+            try {
+                if (typeof targetInst.drawFrame === "function") targetInst.drawFrame(false);
+            } catch (e) {}
+            const outKey = activeLayer;
+            const outInst = stagePlayers[outKey];
+            const inLayer = stageLayers[targetKey];
+            personaSwitching = true;
+            persona = name;
+            inLayer.classList.add("top", "fading-in");
+            inLayer.style.opacity = "0";
+            void inLayer.offsetWidth;
+            inLayer.style.opacity = "1";
+            if (outInst) stageLayers[outKey].style.opacity = "0";
+            activeLayer = targetKey;
+            petPlayer = targetInst;
+            window.petPlayer = targetInst;
+            try {
+                targetInst.startRendering();
+                targetInst.play();
+            } catch (e) {}
+            if (name === "room") {
+                if (outInst) { try { outInst.pause(); outInst.stopRendering(); } catch (e) {} }
+            } else {
+                const roomInst = roomKey ? stagePlayers[roomKey] : null;
+                if (roomInst) { try { roomInst.pause(); roomInst.stopRendering(); } catch (e) {} }
+            }
+            window.setTimeout(function () {
+                inLayer.classList.remove("fading-in");
+                inLayer.classList.add("active");
+                inLayer.style.opacity = "";
+                if (outInst) {
+                    stageLayers[outKey].classList.remove("active", "top");
+                    stageLayers[outKey].style.opacity = "";
+                }
+                personaSwitching = false;
+                const next = personaPending;
+                personaPending = null;
+                document.title = "PERSONA_READY:" + name;
+                if (next && next !== persona) {
+                    window.setPersona(next);
+                }
+                drainRoomRequest();
             }, 300);
             return true;
         };
@@ -705,7 +933,7 @@
         // 游戏素材没有走路动画，这里用整体姿态模拟：横向摆动 + 上下起伏 + 朝向翻转 + 扬尘/影子。
         // 若未来某个模型自带 walk/run 动画，则优先循环播放该动画，并减小程序化摆动。
         function gaitFindWalkClip() {
-            const anims = window.availableAnimations || [];
+            const anims = personaAnimations();
             return anims.find(n => /^(walk|run|move|march|stroll)/i.test(n)) || "";
         }
 
@@ -844,14 +1072,19 @@
                     effectId: window.GAIT_EFFECTS[effectId] ? effectId : 'dust',
                 };
                 gaitSetFacing(dir);
-                walkLean = dir * 0.9;
+                walkLean = dir * (clip ? 0.5 : 0.9);
                 applyBodyTransform();
                 gaitShadow(true);
                 if (clip) {
-                    // 有真正的走路动画时循环播放它
+                    // 有真正的走路动画时循环播放它（荒原模型），可单独调速
                     actionQueue = [];
                     isPlaying = true;
-                    safeSetAnimation(petPlayer, clip, true);
+                    roomIdleLoop = "";
+                    const entry = safeSetAnimation(petPlayer, clip, true);
+                    const ts = Math.max(0.4, Math.min(3.5, (opts && opts.walkTimeScale) || 1));
+                    try {
+                        if (entry) entry.timeScale = ts;
+                    } catch (e) {}
                 } else {
                     safeSetAnimation(petPlayer, idleAnimation, true);
                 }
@@ -860,7 +1093,7 @@
                     const t = (now - gait.started) / 1000;
                     const phase = t * Math.PI * 2 * gait.cadence;
                     const sk = petPlayer && petPlayer.skeleton;
-                    if (sk) {
+                    if (sk && !gait.clip) {
                         sk.x = Math.sin(phase) * gait.sway;
                         sk.y = -550 - Math.abs(Math.sin(phase)) * (gait.bob ?? 3.5);
                     }
@@ -909,6 +1142,15 @@
                     applyBodyTransform();
                     return;
                 }
+                if (dur <= 0) {
+                    // 立即停止时不依赖下一帧（隐藏/离屏页面可能没有 rAF）
+                    sk.x = 0;
+                    sk.y = -550;
+                    walkLean = 0;
+                    applyBodyTransform();
+                    safeSetAnimation(petPlayer, persona === "room" ? "idle" : idleAnimation, true);
+                    return;
+                }
                 const step = function(now) {
                     const k = dur <= 0 ? 1 : Math.min(1, (now - t0) / dur);
                     sk.x = fromX * (1 - k);
@@ -922,7 +1164,7 @@
                         sk.y = -550;
                         walkLean = 0;
                         applyBodyTransform();
-                        if (!gait.clip) safeSetAnimation(petPlayer, idleAnimation, true);
+                        safeSetAnimation(petPlayer, persona === "room" ? "idle" : idleAnimation, true);
                     }
                 };
                 requestAnimationFrame(step);
@@ -935,7 +1177,7 @@
             const d = dir < 0 ? -1 : 1;
             gait.dir = d;
             gaitSetFacing(d);
-            walkLean = d * 0.9;
+            walkLean = d * (gait.clip ? 0.5 : 0.9);
             applyBodyTransform();
         };
 
@@ -954,15 +1196,41 @@
 
         window.playAction = function(actionName) {
             if (!petPlayer || stageMode === "udimo") return;
-            if (actionName === "idle") actionName = idleAnimation;
-            if (!window.availableAnimations.includes(actionName)) {
-                actionName = idleAnimation;
-                if (!window.availableAnimations.includes(actionName)) actionName = "idle";
+            const requestedName = actionName;
+            const anims = personaAnimations();
+            const idleName = persona === "room" ? "idle" : idleAnimation;
+            // 荒原生日是 up(一次) + loop(常驻) 两段，作为一个互动整体播放
+            if (persona === "room" && String(actionName).indexOf("idle_birthday") === 0) {
+                actionQueue = [];
+                isPlaying = true;
+                const up = anims.indexOf("idle_birthday_up") >= 0 ? "idle_birthday_up" : "";
+                const loop = anims.indexOf("idle_birthday_loop") >= 0 ? "idle_birthday_loop" : "";
+                roomIdleLoop = loop;
+                if (up) {
+                    safeSetAnimation(petPlayer, up, false);
+                    return;
+                }
+                if (loop) {
+                    safeSetAnimation(petPlayer, loop, true);
+                    return;
+                }
+            }
+            roomIdleLoop = "";
+            if (actionName === "idle") actionName = idleName;
+            if (!anims.includes(actionName)) {
+                actionName = idleName;
+                if (!anims.includes(actionName)) {
+                    actionName = anims.includes("idle") ? "idle" : (anims[0] || "idle");
+                }
             }
             actionQueue = []; 
             isPlaying = true;
-            const isLoop = (actionName === idleAnimation || actionName === "sleep");
+            const isLoop = (actionName === idleName || actionName === "sleep");
             safeSetAnimation(petPlayer, actionName, isLoop);
+            if (!switchState && requestedName === "born" && actionName !== "born") {
+                // 模型没有 born：直接放行，避免 Qt 一直等下一条 BORN_DONE
+                document.title = "BORN_DONE";
+            }
         };
 
         window.showStatusBadge = function(text) {
@@ -984,7 +1252,8 @@
         };
 
         window.playComboList = function(animList) {
-            if (!petPlayer || stageMode === "udimo" || !animList || animList.length === 0) return;
+            if (!petPlayer || stageMode === "udimo" || persona !== "fight"
+                    || !animList || animList.length === 0) return;
             let validAnims = animList.filter(name => window.availableAnimations.includes(name));
             if (validAnims.length > 0) {
                 actionQueue = validAnims;

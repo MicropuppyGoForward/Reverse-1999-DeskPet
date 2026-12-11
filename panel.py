@@ -349,6 +349,30 @@ class UdimoJob(QThread):
             self.done.emit(False, str(e))
 
 
+class RoomJob(QThread):
+    log_line = Signal(str)
+    done = Signal(bool, str)
+
+    def __init__(self, target, force=False, parent=None):
+        super().__init__(parent)
+        self.target = target
+        self.force = force
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        try:
+            import spider
+            ok = spider.supplement_room(self.target, force=self.force,
+                                        log=self.log_line.emit,
+                                        should_stop=lambda: self._stop)
+            self.done.emit(bool(ok), "" if ok else "荒原动作补充未完成")
+        except Exception as e:
+            self.done.emit(False, str(e))
+
+
 class BatchVoiceJob(QThread):
     log_line = Signal(str)
     done = Signal(int, int)
@@ -373,6 +397,74 @@ class BatchVoiceJob(QThread):
                 success = spider.sync_voices(target, force=self.force,
                                              log=self.log_line.emit,
                                              should_stop=lambda: self._stop)
+            except Exception as e:
+                self.log_line.emit(f"[ERROR] {target}: {e}")
+                success = False
+            if success:
+                ok += 1
+            else:
+                fail += 1
+        self.done.emit(ok, fail)
+
+
+class BatchUdimoJob(QThread):
+    log_line = Signal(str)
+    done = Signal(int, int)
+
+    def __init__(self, targets, force=False, parent=None):
+        super().__init__(parent)
+        self.targets = list(targets)
+        self.force = force
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        import spider
+        ok = fail = 0
+        for target in self.targets:
+            if self._stop:
+                break
+            self.log_line.emit(f"===== {target} =====")
+            try:
+                success = spider.supplement_udimo(target, force=self.force,
+                                                  log=self.log_line.emit,
+                                                  should_stop=lambda: self._stop)
+            except Exception as e:
+                self.log_line.emit(f"[ERROR] {target}: {e}")
+                success = False
+            if success:
+                ok += 1
+            else:
+                fail += 1
+        self.done.emit(ok, fail)
+
+
+class BatchRoomJob(QThread):
+    log_line = Signal(str)
+    done = Signal(int, int)
+
+    def __init__(self, targets, force=False, parent=None):
+        super().__init__(parent)
+        self.targets = list(targets)
+        self.force = force
+        self._stop = False
+
+    def stop(self):
+        self._stop = True
+
+    def run(self):
+        import spider
+        ok = fail = 0
+        for target in self.targets:
+            if self._stop:
+                break
+            self.log_line.emit(f"===== {target} =====")
+            try:
+                success = spider.supplement_room(target, force=self.force,
+                                                 log=self.log_line.emit,
+                                                 should_stop=lambda: self._stop)
             except Exception as e:
                 self.log_line.emit(f"[ERROR] {target}: {e}")
                 success = False
@@ -480,6 +572,10 @@ class DetailDialog(QDialog):
         self.btn_fetch_udimo = QPushButton(i18n.t("btn_fetch_udimo"))
         self.btn_fetch_udimo.clicked.connect(self.fetch_udimo)
         layout.addWidget(self.btn_fetch_udimo)
+
+        self.btn_fetch_room = QPushButton(i18n.t("btn_fetch_room"))
+        self.btn_fetch_room.clicked.connect(self.fetch_room)
+        layout.addWidget(self.btn_fetch_room)
 
         self.btn_refine_tone = QPushButton("🎭 提炼说话语气")
         self.btn_refine_tone.clicked.connect(self.refine_tone)
@@ -688,6 +784,29 @@ class DetailDialog(QDialog):
             self.lore_log.appendPlainText("✅ 尤提姆补充完成（重启桌宠后生效）。")
         else:
             self.lore_log.appendPlainText(f"❌ 尤提姆补充未完成：{error or '未知原因'}")
+        self.load_details()
+
+    def fetch_room(self):
+        if getattr(self, "room_job", None) and self.room_job.isRunning():
+            self.room_job.stop()
+            self.btn_fetch_room.setText("⏳ 正在停止……")
+            return
+        base_name = (self.config or {}).get("base") or re.sub(r"(_\d+)?(_insight2)?$", "", self.char_name) or self.char_name
+        self.lore_log.clear()
+        self.lore_log.appendPlainText(f"开始为 {base_name} 检查并补充荒原动作……")
+        self.btn_fetch_room.setText("⏹ 取消补充")
+        self.room_job = RoomJob(base_name, parent=self)
+        self.room_job.log_line.connect(self.append_lore_log)
+        self.room_job.done.connect(self.on_room_finished)
+        self.room_job.start()
+
+    def on_room_finished(self, ok, error):
+        self.btn_fetch_room.setEnabled(True)
+        self.btn_fetch_room.setText(i18n.t("btn_fetch_room"))
+        if ok:
+            self.lore_log.appendPlainText(i18n.t("room_done") + " 重启桌宠后生效。")
+        else:
+            self.lore_log.appendPlainText(i18n.t("room_failed", err=error or "未知原因"))
         self.load_details()
 
     def refine_tone(self):
@@ -1259,6 +1378,14 @@ class PanelWindow(QMainWindow):
         self.btn_fetch_all_voice.clicked.connect(self.fetch_all_voice)
         detail_layout.addWidget(self.btn_fetch_all_voice)
 
+        self.btn_fetch_all_udimo = QPushButton(i18n.t("btn_fetch_all_udimo"))
+        self.btn_fetch_all_udimo.clicked.connect(self.fetch_all_udimo)
+        detail_layout.addWidget(self.btn_fetch_all_udimo)
+
+        self.btn_fetch_all_room = QPushButton(i18n.t("btn_fetch_all_room"))
+        self.btn_fetch_all_room.clicked.connect(self.fetch_all_room)
+        detail_layout.addWidget(self.btn_fetch_all_room)
+
         detail_layout.addStretch()
 
         # 底部按钮
@@ -1506,6 +1633,78 @@ class PanelWindow(QMainWindow):
         dialog.show()
         job.start()
 
+    def fetch_all_udimo(self):
+        if getattr(self, "batch_udimo_job", None) and self.batch_udimo_job.isRunning():
+            QMessageBox.information(self, "提示", "批量补充尤提姆已经在进行中了。")
+            return
+        bases = [b for b in self._character_bases() if os.path.isdir(os.path.join(CHAR_DIR, b))]
+        if not bases:
+            QMessageBox.warning(self, "提示", "角色库里还没有角色。")
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("🐾 批量补充尤提姆模型")
+        dialog.resize(640, 440)
+        lay = QVBoxLayout(dialog)
+        log = QPlainTextEdit()
+        log.setReadOnly(True)
+        lay.addWidget(log)
+        row = QHBoxLayout()
+        row.addStretch()
+        btn_cancel = QPushButton(i18n.t("cancel_fetch"))
+        row.addWidget(btn_cancel)
+        lay.addLayout(row)
+
+        self.batch_log = log
+        log.appendPlainText(f"准备为 {len(bases)} 个角色补充尤提姆模型：{', '.join(bases)}")
+
+        job = BatchUdimoJob(bases, parent=self)
+        self.batch_udimo_job = job
+        job.log_line.connect(self.append_batch_log)
+        job.done.connect(lambda ok, fail: self.append_batch_log(f"\n尤提姆补充结束：成功 {ok} 个，失败 {fail} 个。"))
+        btn_cancel.clicked.connect(job.stop)
+        dialog.finished.connect(lambda _result: job.stop())
+        self.btn_fetch_all_udimo.setEnabled(False)
+        job.done.connect(lambda *_: self.btn_fetch_all_udimo.setEnabled(True))
+        dialog.show()
+        job.start()
+
+    def fetch_all_room(self):
+        if getattr(self, "batch_room_job", None) and self.batch_room_job.isRunning():
+            QMessageBox.information(self, "提示", "批量补充荒原模型已经在进行中了。")
+            return
+        bases = [b for b in self._character_bases() if os.path.isdir(os.path.join(CHAR_DIR, b))]
+        if not bases:
+            QMessageBox.warning(self, "提示", "角色库里还没有角色。")
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("🌿 批量补充荒原模型")
+        dialog.resize(640, 440)
+        lay = QVBoxLayout(dialog)
+        log = QPlainTextEdit()
+        log.setReadOnly(True)
+        lay.addWidget(log)
+        row = QHBoxLayout()
+        row.addStretch()
+        btn_cancel = QPushButton(i18n.t("cancel_fetch"))
+        row.addWidget(btn_cancel)
+        lay.addLayout(row)
+
+        self.batch_log = log
+        log.appendPlainText(f"准备为 {len(bases)} 个角色补充荒原模型：{', '.join(bases)}")
+
+        job = BatchRoomJob(bases, parent=self)
+        self.batch_room_job = job
+        job.log_line.connect(self.append_batch_log)
+        job.done.connect(lambda ok, fail: self.append_batch_log(f"\n荒原模型补充结束：成功 {ok} 个，失败 {fail} 个。"))
+        btn_cancel.clicked.connect(job.stop)
+        dialog.finished.connect(lambda _result: job.stop())
+        self.btn_fetch_all_room.setEnabled(False)
+        job.done.connect(lambda *_: self.btn_fetch_all_room.setEnabled(True))
+        dialog.show()
+        job.start()
+
     def show_details(self):
         char_name = self._current_char_name()
         if not char_name: return
@@ -1670,6 +1869,16 @@ class PanelWindow(QMainWindow):
         cross_talk_hint.setWordWrap(True)
         cross_talk_hint.setStyleSheet("color: #888; font-size: 11px;")
         form_layout.addRow("", cross_talk_hint)
+
+        # 荒原动作形态：on / off（每个角色需已有 room 资源）
+        self.combo_room_persona = QComboBox()
+        self.combo_room_persona.addItem(i18n.t("room_persona_on"), "on")
+        self.combo_room_persona.addItem(i18n.t("room_persona_off"), "off")
+        form_layout.addRow(i18n.t("settings_room_persona") + ":", self.combo_room_persona)
+        room_hint = QLabel(i18n.t("room_persona_hint"))
+        room_hint.setWordWrap(True)
+        room_hint.setStyleSheet("color: #888; font-size: 11px;")
+        form_layout.addRow("", room_hint)
 
         # 👇 新增：窗口大小设置
         self.spin_width = QSpinBox()
@@ -1850,13 +2059,15 @@ class PanelWindow(QMainWindow):
         self.check_stream.setChecked(bool(cfg.get("stream", True)))
 
         app = i18n.load_app_config(DATA_DIR)
-        combo_defaults = {"walk_activity": "normal", "walk_effect": "dust", "cross_talk": "low"}
+        combo_defaults = {"walk_activity": "normal", "walk_effect": "dust",
+                          "cross_talk": "low", "room_persona": "on"}
         for combo, key in ((self.combo_ui_lang, "ui_lang"),
                            (self.combo_voice_lang, "voice_lang"),
                            (self.combo_subtitle_lang, "subtitle_lang"),
                            (self.combo_walk, "walk_activity"),
                            (self.combo_walk_effect, "walk_effect"),
-                           (self.combo_cross_talk, "cross_talk")):
+                           (self.combo_cross_talk, "cross_talk"),
+                           (self.combo_room_persona, "room_persona")):
             index = combo.findData(app.get(key) or combo_defaults.get(key, "zh"))
             if index >= 0:
                 combo.setCurrentIndex(index)
@@ -1905,6 +2116,7 @@ class PanelWindow(QMainWindow):
             "walk_activity": self.combo_walk.currentData() or "normal",
             "walk_effect": self.combo_walk_effect.currentData() or "dust",
             "cross_talk": self.combo_cross_talk.currentData() or "low",
+            "room_persona": self.combo_room_persona.currentData() or "on",
         })
         i18n.save_app_config(DATA_DIR, app_cfg)
         api_key = ""

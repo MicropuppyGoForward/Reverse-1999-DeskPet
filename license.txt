@@ -1,6 +1,6 @@
 重返未来 1999 - 桌面宠物 (Reverse: 1999 Desktop Pet)
 Reverse: 1999 Desktop Pet
-Copyright (c) 2023-2024 Micropuppy
+Copyright (c) 2023-2026 Micropuppy (GoForward)
 GitHub: github.com/MicropuppyGoForward
 
 本软件包含两部分内容：源代码 与 第三方游戏资产（模型、音频、图像等）。请仔细阅读以下许可条款。
@@ -44,6 +44,8 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 - 仅供个人学习与交流：本软件的资产抓取功能（Spider）仅供个人技术学习与桌宠美化使用。
 - 24 小时删除原则：请在下载、体验或测试后 24 小时内删除从本软件获取的所有游戏资产。若您喜欢该游戏，请支持官方正版。
 
+荒原（房间）模型说明：荒原模型由第三方社区仓库 myssal/Reverse-1999-CN-Asset 解包整理，该仓库未声明开源许可证，其素材版权同样归深蓝互动所有。本项目不打包、不转售、不再分发这些模型，仅在安装或补拉时按需下载到使用者本机的 characters/ 目录。若相关权利方提出要求，请停止使用并删除本地文件。
+
 【English】
 All visual, audio, textual, and model resources related to Reverse: 1999 (including but not limited to Spine/Live2D models, voice files, skill icons, and game text) are the intellectual property of Guangzhou Bluepoch Co., Ltd. (Bluepoch).
 
@@ -53,27 +55,30 @@ The game assets extracted, downloaded, or displayed by this software are subject
 - Personal study and exchange only: The asset scraping feature (Spider) is intended solely for personal technical learning and desktop pet customization.
 - 24-hour deletion rule: Please delete all game assets obtained through this software within 24 hours after downloading, experiencing, or testing them. If you enjoy the game, please support the official release.
 
+Wilderness (room) models: These models are unpacked by the third-party community repository myssal/Reverse-1999-CN-Asset, which declares no open-source license; the assets remain the property of Bluepoch. This project does not bundle, resell, or redistribute them — they are downloaded on demand to the user's local characters/ directory during installation or backfill. If a rights holder requests it, stop using and delete the local files.
+
 ════════════════════════════════════════════════════════════
 ⚠️ 第三部分：免责声明 / Part 3 — Disclaimer
 ════════════════════════════════════════════════════════════
 
 【中文】
 - 非官方声明：本软件为第三方粉丝制作的同人作品（Fan-made），与 深蓝互动（Bluepoch）官方无任何关联。
-- 风险自担：本软件使用了网页自动化抓包技术获取公开数据。开发者不对因使用本软件导致的任何账号封禁、数据丢失、计算机损坏或其他法律纠纷承担任何责任。
+- 风险自担：本软件通过公开接口获取角色资料与素材。开发者不对因使用本软件导致的任何账号封禁、数据丢失、计算机损坏或其他法律纠纷承担任何责任。
 - 不提供担保：本软件按“原样”提供，不附带任何明示或暗示的保证。开发者不对软件的无中断运行或错误纠正作出承诺。
 
 【English】
 - Unofficial: This software is a third-party fan-made work with no affiliation whatsoever with Bluepoch.
-- Use at your own risk: This software uses web automation to obtain publicly available data. The developer assumes no responsibility for any account bans, data loss, computer damage, or other legal disputes resulting from the use of this software.
+- Use at your own risk: This software obtains character data and assets through public endpoints. The developer assumes no responsibility for any account bans, data loss, computer damage, or other legal disputes resulting from the use of this software.
 - No warranty: This software is provided "as is", without any express or implied warranties. The developer does not guarantee uninterrupted operation or correction of errors.
 
 ════════════════════════════════════════════════════════════
 🙏 第三方开源库致谢 / Third-Party Acknowledgements
 ════════════════════════════════════════════════════════════
 
-This project would not be possible without the following open-source software:
+This project would not be possible without the following open-source software and community resources:
 
 - PySide6 (LGPL-3.0)
 - Pygame (LGPL-2.1)
 - Spine Runtimes (Spine Runtimes License)
 - uttu.merui.net (data resource site — thanks for the selfless contribution from the fan community)
+- myssal/Reverse-1999-CN-Asset (community-unpacked wilderness/room models — no license declared; see Part 2)

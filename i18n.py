@@ -23,6 +23,7 @@ APP_DEFAULTS = {
     "walk_activity": "normal",
     "walk_effect": "dust",
     "cross_talk": "low",
+    "room_persona": "on",
 }
 
 WALK_LEVELS = ("off", "low", "normal", "high")
@@ -30,6 +31,8 @@ WALK_LEVELS = ("off", "low", "normal", "high")
 WALK_EFFECTS = ("dust", "star")
 # 桌宠互聊频率档位（main.py 的 CrossTalkManager 消费）
 CROSS_TALK_LEVELS = ("off", "low", "normal", "high")
+# 荒原模型形态开关（main.py 解析角色 config.room 时消费）
+ROOM_PERSONA_LEVELS = ("on", "off")
 
 UI_LANGS = ("zh", "en")
 VOICE_LANGS = ("zh", "en")
@@ -56,6 +59,8 @@ _STRINGS = {
         "menu_open_panel": "⚙️ 打开控制面板",
         "menu_switch_char": "🔄 切换角色",
         "menu_actions": "🎬 播放动作",
+        "menu_actions_room": "🌿 荒原动作",
+        "menu_actions_fight": "⚔️ 战斗动作",
         "menu_idle_chat": "💬 让她说点什么",
         "menu_sounds": "🔊 听听声音",
         "menu_states": "🌟 切换形态",
@@ -113,6 +118,8 @@ _STRINGS = {
         "btn_delete": "🗑️ 删除角色",
         "btn_fetch_all_lore": "📚 补全全部角色故事",
         "btn_fetch_all_voice": "🌐 批量补齐双语语音",
+        "btn_fetch_all_udimo": "🐾 批量补充尤提姆模型",
+        "btn_fetch_all_room": "🌿 批量补充荒原模型",
         "no_characters": "还没有安装角色",
         "scale_saved": "{name} 的缩放已保存！\n重启桌宠后生效。",
         "delete_title": "删除角色",
@@ -145,6 +152,10 @@ _STRINGS = {
         "cross_talk_normal": "中（约 3–5 分钟一次）",
         "cross_talk_high": "高（约 1.5–2.5 分钟一次）",
         "cross_talk_hint": "同屏至少 2 只桌宠时会自己聊几句；未配置 AI 时改用角色自带闲聊语音。",
+        "settings_room_persona": "荒原动作形态",
+        "room_persona_on": "开启（待机/行走使用荒原模型）",
+        "room_persona_off": "关闭（只使用战斗模型）",
+        "room_persona_hint": "已下载荒原动作的角色，待机、点击与走动会用荒原模型；长按技能盘时切回战斗模型。每只桌宠会常驻两个模型，机器吃力时建议关闭。",
         "settings_ai": "AI 对话设置（Z.AI / 智谱 GLM）",
         "ai_preset": "服务预设",
         "ai_key": "API Key",
@@ -178,6 +189,9 @@ _STRINGS = {
         "btn_fetch_lore": "📖 补全 / 更新角色故事",
         "btn_fetch_voice": "🌐 补齐双语语音",
         "btn_fetch_udimo": "🐾 补充尤提姆模型",
+        "btn_fetch_room": "🌿 补充荒原动作",
+        "room_done": "荒原动作补齐完成。",
+        "room_failed": "荒原动作补齐失败：{err}",
         "fetching": "正在抓取…",
         "cancel_fetch": "⏹ 取消抓取",
         "lore_done": "故事抓取完成。",
@@ -267,6 +281,8 @@ _STRINGS = {
         "menu_open_panel": "⚙️ Open panel",
         "menu_switch_char": "🔄 Switch character",
         "menu_actions": "🎬 Play action",
+        "menu_actions_room": "🌿 Wilderness actions",
+        "menu_actions_fight": "⚔️ Combat actions",
         "menu_idle_chat": "💬 Say something",
         "menu_sounds": "🔊 Listen",
         "menu_states": "🌟 Switch form",
@@ -320,6 +336,8 @@ _STRINGS = {
         "btn_delete": "🗑️ Delete",
         "btn_fetch_all_lore": "📚 Fetch all stories",
         "btn_fetch_all_voice": "🌐 Sync all bilingual voices",
+        "btn_fetch_all_udimo": "🐾 Add udimo for all",
+        "btn_fetch_all_room": "🌿 Add wilderness for all",
         "no_characters": "No characters installed",
         "scale_saved": "Scale saved for {name}.\nRestart the pet to apply.",
         "delete_title": "Delete character",
@@ -351,6 +369,10 @@ _STRINGS = {
         "cross_talk_normal": "Normal (~3–5 min)",
         "cross_talk_high": "High (~1.5–2.5 min)",
         "cross_talk_hint": "Needs at least 2 pets on screen; falls back to built-in idle voice lines when AI is not configured.",
+        "settings_room_persona": "Wilderness model",
+        "room_persona_on": "On (idle/walk use the room model)",
+        "room_persona_off": "Off (fight model only)",
+        "room_persona_hint": "Characters with downloaded room assets use the wilderness model for idle, click and walking; long-pressing the skill board switches to the fight model. Each pet keeps two models loaded — turn this off on low-end machines.",
         "settings_ai": "AI chat (Z.AI / Zhipu GLM)",
         "ai_preset": "Preset",
         "ai_key": "API Key",
@@ -383,6 +405,9 @@ _STRINGS = {
         "btn_fetch_lore": "📖 Fetch / update story",
         "btn_fetch_voice": "🌐 Sync bilingual voices",
         "btn_fetch_udimo": "🐾 Add udimo model",
+        "btn_fetch_room": "🌿 Add wilderness model",
+        "room_done": "Wilderness model added.",
+        "room_failed": "Wilderness model fetch failed: {err}",
         "fetching": "Fetching…",
         "cancel_fetch": "⏹ Cancel",
         "lore_done": "Story fetched.",
@@ -491,6 +516,9 @@ def normalize_app_config(raw):
     cross = raw.get("cross_talk")
     if isinstance(cross, str) and cross.strip().lower() in CROSS_TALK_LEVELS:
         cfg["cross_talk"] = cross.strip().lower()
+    room = raw.get("room_persona")
+    if isinstance(room, str) and room.strip().lower() in ROOM_PERSONA_LEVELS:
+        cfg["room_persona"] = room.strip().lower()
     return cfg
 
 

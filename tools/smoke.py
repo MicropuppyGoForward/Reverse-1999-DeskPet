@@ -140,6 +140,50 @@ def test_spider_pure_helpers() -> None:
     assert spider.supplement_udimo("") is False
     assert spider.supplement_udimo("../evil") is False
     assert spider.supplement_udimo("__smoke_no_such_base__") is False
+
+    # 荒原（room）资源：独立主机白名单 + 纯解析/挑选助手
+    assert spider._safe_room_url(
+        "https://raw.githubusercontent.com/myssal/Reverse-1999-CN-Asset/master/roles/302001_bolinyidong/302001_bolinyidong_room.skel"
+    ).startswith("https://raw.githubusercontent.com/")
+    assert spider._safe_room_url("https://api.github.com/repos/a/b") == "https://api.github.com/repos/a/b"
+    assert spider._safe_room_url("http://raw.githubusercontent.com/a") == ""
+    assert spider._safe_room_url("https://evil.example/a") == ""
+    assert spider._safe_room_url("https://user:pass@raw.githubusercontent.com/a") == ""
+    assert spider._room_basename("v1a9_304803_yuanlv") == "304803_yuanlv"
+    assert spider._room_basename("302001_bolinyidong") == "302001_bolinyidong"
+    assert spider._room_page_names(
+        "302001.png\nsize:512,1024\nfilter:Linear,Linear\n302001_c_bq\nbounds:1,2,3,4\n"
+    ) == ["302001.png"]
+    assert spider._room_pick_assets(
+        ["304803_yuanlv_room.skel", "304803_yuanlv.atlas", "304803_yuanlv.png"],
+        "304803_yuanlv",
+    ) == ("304803_yuanlv_room.skel", "304803_yuanlv.atlas")
+    assert spider._room_pick_assets(
+        ["v1_room.skel", "v1_fight.atlas", "v1.atlas"], "x"
+    ) == ("v1_room.skel", "v1.atlas")
+    parsed = spider._room_parse_arcanist([{
+        "live2d": [{
+            "id": 302001,
+            "spine": "https://github.com/myssal/Reverse-1999-CN-Asset/tree/master/roles/302001_bolinyidong",
+        }]
+    }], "master")
+    assert parsed["302001"]["dir"] == "roles/302001_bolinyidong"
+    with tempfile.TemporaryDirectory() as tmp:
+        assert spider._room_missing(tmp, None) is True
+        assert spider._room_missing(tmp, {"skel": "room/a.skel", "atlas": "room/a.atlas"}) is True
+        room = os.path.join(tmp, "room")
+        os.makedirs(room)
+        for name, data in (("a_room.skel", b"x"), ("a.atlas", b"a.png\nsize:1,1\nbounds:0,0,1,1\n")):
+            with open(os.path.join(room, name), "wb") as f:
+                f.write(data)
+        entry = {"skel": "room/a_room.skel", "atlas": "room/a.atlas"}
+        assert spider._room_missing(tmp, entry) is True  # 贴图页缺失
+        with open(os.path.join(room, "a.png"), "wb") as f:
+            f.write(b"x")
+        assert spider._room_missing(tmp, entry) is False
+    assert spider.supplement_room("") is False
+    assert spider.supplement_room("../evil") is False
+    assert spider.supplement_room("__smoke_no_such_base__") is False
     import json as _json
     with tempfile.TemporaryDirectory() as tmp:
         default = os.path.join(tmp, "default")
@@ -173,6 +217,10 @@ def test_app_config_normalization() -> None:
     assert i18n.normalize_app_config({"cross_talk": "off"})["cross_talk"] == "off"
     assert i18n.normalize_app_config({"cross_talk": "bogus"})["cross_talk"] == "low"
     assert i18n.normalize_app_config(None)["cross_talk"] == "low"
+    assert i18n.normalize_app_config({})["room_persona"] == "on"
+    assert i18n.normalize_app_config({"room_persona": "OFF"})["room_persona"] == "off"
+    assert i18n.normalize_app_config({"room_persona": "bogus"})["room_persona"] == "on"
+    assert i18n.normalize_app_config(None)["room_persona"] == "on"
 
 
 class _FixedRng:
@@ -300,6 +348,27 @@ def test_skill_animation_sequence() -> None:
     assert "skill2_channel" not in main.skill_animation_sequence("skill2", anims)
 
 
+def test_room_action_pool() -> None:
+    import app_paths
+
+    app_paths.legacy_dirs = lambda: []
+    import main
+
+    anims = ["idle", "sleep", "walk", "run", "click_1", "click_2", "hit",
+             "idle_birthday_up", "idle_birthday_loop"]
+    pool = main.room_action_pool(anims)
+    assert pool.count("click_1") == 6 and pool.count("click_2") == 6
+    assert "hit" in pool
+    assert "walk" not in pool and "run" not in pool
+    assert "idle" not in pool and "sleep" not in pool
+    assert pool.count("idle_birthday_up") == 1
+    assert "idle_birthday_loop" not in pool
+    assert main.room_action_pool([]) == []
+    assert main.room_action_pool(None) == []
+    only_loop = ["idle_birthday_loop"]
+    assert main.room_action_pool(only_loop) == ["idle_birthday_loop"]
+
+
 def test_pet_roster() -> None:
     import app_paths
 
@@ -370,6 +439,7 @@ def main() -> int:
     check("spider pure helpers", test_spider_pure_helpers)
     check("pet roster sanitizer", test_pet_roster)
     check("skill animation sequence", test_skill_animation_sequence)
+    check("room action pool", test_room_action_pool)
     check("app config normalization", test_app_config_normalization)
     check("cross-talk helpers", test_crosstalk_helpers)
 

@@ -93,7 +93,7 @@ pyinstaller --noconfirm Reverse1999_Pet.spec
 2. **Start Menu**：创建 `重返未来 1999 桌宠` 文件夹，放两个快捷方式：
    - `Reverse1999_pet.exe`（普通启动，会自动判断是否进入 OOBE）
    - `Reverse1999_pet.exe --oobe`（重新运行引导）
-3. **Add/Remove Programs**：填写显示名、版本 `3.0.5`、发布者、图标 `icon.ico`。
+3. **Add/Remove Programs**：填写显示名、版本 `3.2.5`、发布者、图标 `icon.ico`。
    - 版本号请与 `version.py` 的 `APP_VERSION`、程序「关于」保持一致。
    - Setup Factory 默认用「产品名 + 版本号」作为卸载注册表键名（实测：
      `HKLM\...\Uninstall\重返未来1999桌宠2.1.0`）。每次版本变化都会新建一个键，
@@ -169,7 +169,7 @@ File.Run(
 -- 1) 删除其它版本的「程序和功能」条目，只保留当前版本
 Shell.Execute(
   SessionVar.Expand("%AppFolder%") .. "\\Reverse1999_pet.exe",
-  "--cleanup-uninstall --version 3.0.5",
+  "--cleanup-uninstall --version 3.2.5",
   "",
   SW_HIDE,
   true
@@ -227,13 +227,13 @@ Reverse1999_Pet_Setup.exe /S
 `HKLM\Software\Microsoft\Windows\CurrentVersion\Uninstall\重返未来1999桌宠2.0.0`
 和 `...2.1.0`。升级安装只覆盖文件，不会删除旧键，所以控制面板保留历史项。
 
-**一次性清理**（升级到当前版本之后执行，先预览再执行；示例为 3.0.5）：
+**一次性清理**（升级到当前版本之后执行，先预览再执行；示例为 3.2.5）：
 
 ```powershell
-# 预览：保留 3.0.5，删除 2.0.0 / 2.1.0 / 2.2.0 / 2.2.1 / 2.3.1 等旧条目
-.\Reverse1999_pet.exe --cleanup-uninstall --version 3.0.5 --dry-run
+# 预览：保留 3.2.5，删除 2.0.0 / 2.1.0 / 2.2.0 / 2.2.1 / 2.3.1 等旧条目
+.\Reverse1999_pet.exe --cleanup-uninstall --version 3.2.5 --dry-run
 # 实际清理
-.\Reverse1999_pet.exe --cleanup-uninstall --version 3.0.5
+.\Reverse1999_pet.exe --cleanup-uninstall --version 3.2.5
 ```
 
 > `--version` 必须是**要保留的当前版本**（与 `version.py` 的 `APP_VERSION`、安装器版本一致）。

@@ -196,6 +196,359 @@ def _download_udimo(uid, folder, force=False, log=None):
     return not _udimo_missing(folder, uid)
 
 
+# ================= 荒原（room）模型：社区解包仓库 =================
+# 仅本机个人使用：资源写入 git-ignored 的 characters/，不随程序分发。
+ROOM_REPO = "myssal/Reverse-1999-CN-Asset"
+ROOM_BRANCHES = ("master", "main")
+ROOM_HOSTS = {"raw.githubusercontent.com", "api.github.com"}
+ROOM_TIMEOUT = (3, 10)
+ROOM_INDEX_TTL = 7 * 24 * 3600
+ROOM_INDEX_RETRY_SEC = 600
+_ROOM_INDEX_RETRY_AT = 0.0
+_ROOM_DL_FAILS = 0
+_ROOM_DL_RETRY_AT = 0.0
+ROOM_INDEX_NAME = ".room_index.json"
+ROOM_HEADERS = {
+    "User-Agent": HEADERS["User-Agent"],
+    "Accept": "application/vnd.github+json",
+}
+
+
+def _safe_room_url(url):
+    """只允许社区资源仓库的 https 地址（独立于 merui 白名单）。"""
+    text = str(url or "").strip()
+    if not text:
+        return ""
+    try:
+        parts = urlsplit(text)
+        host = (parts.hostname or "").lower()
+        port = parts.port
+    except ValueError:
+        return ""
+    if parts.scheme != "https" or port not in (None, 443):
+        return ""
+    if parts.username or parts.password:
+        return ""
+    if host not in ROOM_HOSTS:
+        return ""
+    return parts.geturl()
+
+
+def _room_raw(path, branch="master"):
+    return _safe_room_url(
+        f"https://raw.githubusercontent.com/{ROOM_REPO}/{branch}/"
+        f"{quote(str(path or '').lstrip('/'), safe='/')}")
+
+
+def _room_api(path):
+    return _safe_room_url(f"https://api.github.com/repos/{ROOM_REPO}/{str(path or '').lstrip('/')}")
+
+
+def _room_get_text(url):
+    url = _safe_room_url(url)
+    if not url:
+        return None
+    try:
+        resp = requests.get(url, headers=ROOM_HEADERS, timeout=ROOM_TIMEOUT, verify=VERIFY_TLS)
+        if resp.status_code == 200 and resp.text:
+            return resp.text
+    except Exception:
+        pass
+    return None
+
+
+def _room_get_json(url):
+    text = _room_get_text(url)
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except Exception:
+        return None
+
+
+def _room_download(url, save_path):
+    """下载单个荒原文件（.part + replace），失败返回 False。"""
+    url = _safe_room_url(url)
+    if not url or not _is_under_characters(save_path):
+        return False
+    tmp_path = save_path + ".part"
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=ROOM_TIMEOUT,
+                            verify=VERIFY_TLS, stream=True)
+        resp.raise_for_status()
+        os.makedirs(os.path.dirname(save_path), exist_ok=True)
+        with open(tmp_path, "wb") as f:
+            for chunk in resp.iter_content(chunk_size=16384):
+                if chunk:
+                    f.write(chunk)
+        resp.close()
+        if not os.path.exists(tmp_path) or os.path.getsize(tmp_path) <= 0:
+            return False
+        os.replace(tmp_path, save_path)
+        return True
+    except Exception:
+        return False
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except Exception:
+                pass
+
+
+def _room_basename(dir_name):
+    """roles 目录去掉 v<ver>_ 前缀后，就是模型文件 basename。"""
+    return re.sub(r"^v\d+a\d+_", "", str(dir_name or "").strip())
+
+
+def _room_page_names(atlas_text):
+    """从 atlas 文本提取贴图页名（形如 302001.png）。"""
+    pages = []
+    for line in (atlas_text or "").splitlines():
+        name = line.strip()
+        if not name or ":" in name:
+            continue
+        if name.lower().endswith((".png", ".webp", ".jpg", ".jpeg")):
+            if name not in pages:
+                pages.append(name)
+    return pages
+
+
+def _room_parse_arcanist(data, branch):
+    """ArcanistMap.json → {model_id: {"dir": "roles/...", "branch": ...}}。"""
+    entries = {}
+    if not isinstance(data, list):
+        return entries
+    for char in data:
+        if not isinstance(char, dict):
+            continue
+        for skin in char.get("live2d") or []:
+            if not isinstance(skin, dict):
+                continue
+            sid = _safe_asset_id(skin.get("id"))
+            spine_url = str(skin.get("spine") or "")
+            match = re.search(r"/(?:tree|blob)/[^/]+/(roles/[^/?#]+)", spine_url)
+            if sid and match:
+                entries.setdefault(sid, {"dir": match.group(1), "branch": branch})
+    return entries
+
+
+def _room_fetch_index():
+    """映射文件优先（一次 raw 下载）；失败时退回 git tree 目录扫描。"""
+    for branch in ROOM_BRANCHES:
+        entries = _room_parse_arcanist(
+            _room_get_json(_room_raw("mappings/ArcanistMap.json", branch)), branch)
+        if entries:
+            return {"fetched_at": time.time(), "source": "arcanist",
+                    "branch": branch, "entries": entries}
+    for branch in ROOM_BRANCHES:
+        root = _room_get_json(_room_api(f"git/trees/{branch}"))
+        roles_sha = ""
+        for item in (root or {}).get("tree") or []:
+            if item.get("path") == "roles" and item.get("type") == "tree":
+                roles_sha = item.get("sha") or ""
+                break
+        if not roles_sha:
+            continue
+        roles = _room_get_json(_room_api(f"git/trees/{roles_sha}"))
+        entries = {}
+        for item in (roles or {}).get("tree") or []:
+            if item.get("type") != "tree":
+                continue
+            name = str(item.get("path") or "")
+            match = re.search(r"(?<!\d)(\d{6})(?!\d)", name)
+            if match:
+                entries.setdefault(match.group(1), {"dir": f"roles/{name}", "branch": branch})
+        if entries:
+            return {"fetched_at": time.time(), "source": "tree",
+                    "branch": branch, "entries": entries}
+    return {}
+
+
+def _room_index_entries(char_root, refresh=False, log=None):
+    global _ROOM_INDEX_RETRY_AT
+    data = _load_json(os.path.join(char_root, ROOM_INDEX_NAME), {})
+    if not isinstance(data, dict):
+        data = {}
+    entries = data.get("entries") if isinstance(data.get("entries"), dict) else {}
+    fresh = (time.time() - float(data.get("fetched_at") or 0)) < ROOM_INDEX_TTL
+    if entries and fresh and not refresh:
+        return entries
+    if not entries and time.time() < _ROOM_INDEX_RETRY_AT:
+        return entries
+    new_data = _room_fetch_index()
+    new_entries = new_data.get("entries") or {}
+    if new_entries:
+        _ROOM_INDEX_RETRY_AT = 0.0
+        try:
+            os.makedirs(char_root, exist_ok=True)
+            with open(os.path.join(char_root, ROOM_INDEX_NAME), "w", encoding="utf-8") as f:
+                json.dump(new_data, f, ensure_ascii=False, indent=2)
+        except Exception:
+            pass
+        return new_entries
+    _ROOM_INDEX_RETRY_AT = time.time() + ROOM_INDEX_RETRY_SEC
+    if not entries:
+        _say(log, "[ROOM] ⚠️ 无法获取荒原资源索引（网络不可用或被限流）")
+    return entries
+
+
+def _room_dir_listing(entry):
+    branch = entry.get("branch") or ROOM_BRANCHES[0]
+    data = _room_get_json(_room_api(
+        f"contents/{entry.get('dir')}?ref={quote(branch, safe='')}"))
+    if not isinstance(data, list):
+        return []
+    return [str(item.get("name") or "") for item in data if isinstance(item, dict)]
+
+
+def _room_pick_assets(names, basename):
+    skel = f"{basename}_room.skel"
+    atlas = f"{basename}.atlas"
+    if skel not in names:
+        skel = next((n for n in names if n.endswith("_room.skel")), "")
+    if atlas not in names:
+        atlases = [n for n in names if n.endswith(".atlas") and "_fight" not in n]
+        atlas = atlases[0] if atlases else ""
+    return skel, atlas
+
+
+def _room_missing(folder, entry):
+    """荒原条目是否缺文件（含 atlas 引用的贴图页）。"""
+    if not isinstance(entry, dict):
+        return True
+    rels = []
+    for key in ("skel", "atlas"):
+        rel = str(entry.get(key) or "").replace("\\", "/")
+        norm = os.path.normpath(rel).replace("\\", "/")
+        if not norm or norm.startswith("../") or os.path.isabs(norm):
+            return True
+        rels.append(rel)
+    for rel in rels:
+        path = os.path.join(folder, rel)
+        if not os.path.isfile(path) or os.path.getsize(path) == 0:
+            return True
+    atlas_path = os.path.join(folder, rels[1])
+    try:
+        with open(atlas_path, "r", encoding="utf-8", errors="replace") as f:
+            atlas_text = f.read()
+    except Exception:
+        return True
+    pages = _room_page_names(atlas_text)
+    if not pages:
+        return True
+    page_dir = os.path.dirname(atlas_path)
+    for page in pages:
+        page_name = _safe_file_name(page)
+        path = os.path.join(page_dir, page_name) if page_name else ""
+        if not page_name or not os.path.isfile(path) or os.path.getsize(path) == 0:
+            return True
+    return False
+
+
+def _download_room(model_id, folder, entry, log=None, should_stop=None):
+    """下载荒原模型到 <角色目录>/room/；校验通过后返回 config.room 条目。"""
+    mid = _safe_asset_id(model_id)
+    if not mid or not isinstance(entry, dict) or not entry.get("dir"):
+        return None
+    branch = entry.get("branch") or ROOM_BRANCHES[0]
+    dir_path = str(entry.get("dir") or "").strip("/")
+    if not dir_path.startswith("roles/") or ".." in dir_path:
+        return None
+    base_name = _room_basename(os.path.basename(dir_path))
+    if not _safe_file_name(base_name):
+        return None
+    room_dir = os.path.join(folder, "room")
+    try:
+        os.makedirs(room_dir, exist_ok=True)
+    except Exception:
+        return None
+
+    tmp_skel = os.path.join(room_dir, ".tmp_room.skel")
+    tmp_atlas = os.path.join(room_dir, ".tmp_room.atlas")
+    tmp_pages = []
+
+    def cleanup():
+        for path in [tmp_skel, tmp_atlas] + tmp_pages:
+            try:
+                if os.path.exists(path):
+                    os.remove(path)
+            except Exception:
+                pass
+
+    skel_name = f"{base_name}_room.skel"
+    atlas_name = f"{base_name}.atlas"
+    if not _room_download(_room_raw(f"{dir_path}/{skel_name}", branch), tmp_skel):
+        skel_name, atlas_name = _room_pick_assets(_room_dir_listing(entry), base_name)
+        if not skel_name or not atlas_name:
+            cleanup()
+            return None
+        if not _room_download(_room_raw(f"{dir_path}/{skel_name}", branch), tmp_skel):
+            cleanup()
+            return None
+    if should_stop is not None and should_stop():
+        cleanup()
+        return None
+    if not _room_download(_room_raw(f"{dir_path}/{atlas_name}", branch), tmp_atlas):
+        cleanup()
+        return None
+
+    try:
+        with open(tmp_skel, "rb") as f:
+            skel_bytes = f.read()
+    except Exception:
+        cleanup()
+        return None
+    if (len(skel_bytes) < 1024 or b"4.2." not in skel_bytes[:64]
+            or not any(tag in skel_bytes for tag in
+                       (b"walk", b"run", b"move", b"march", b"stroll"))):
+        _say(log, f"[ROOM] ⚠️ {mid} 骨骼版本或行走动画校验失败")
+        cleanup()
+        return None
+
+    try:
+        with open(tmp_atlas, "r", encoding="utf-8", errors="replace") as f:
+            atlas_text = f.read()
+    except Exception:
+        cleanup()
+        return None
+    pages = _room_page_names(atlas_text)
+    if not pages:
+        cleanup()
+        return None
+
+    commits = []
+    for page in pages:
+        page_name = _safe_file_name(page)
+        if not page_name:
+            cleanup()
+            return None
+        tmp_page = os.path.join(room_dir, ".tmp_room_" + page_name)
+        if not _room_download(_room_raw(f"{dir_path}/{page}", branch), tmp_page):
+            cleanup()
+            return None
+        tmp_pages.append(tmp_page)
+        commits.append((tmp_page, os.path.join(room_dir, page_name)))
+    if should_stop is not None and should_stop():
+        cleanup()
+        return None
+
+    try:
+        os.replace(tmp_skel, os.path.join(room_dir, f"{base_name}_room.skel"))
+        os.replace(tmp_atlas, os.path.join(room_dir, f"{base_name}.atlas"))
+        for tmp_page, final_page in commits:
+            os.replace(tmp_page, final_page)
+    except Exception:
+        cleanup()
+        return None
+    return {
+        "id": mid,
+        "skel": f"room/{base_name}_room.skel",
+        "atlas": f"room/{base_name}.atlas",
+    }
+
+
 def _voice_url(lang, path):
     if lang not in ("zh", "en"):
         return ""
@@ -1665,6 +2018,13 @@ def install_character(target=None, force=False, skip_voice=False, voice_langs=("
 
     _report(0.94, "写入配置")
 
+    # 荒原模型：社区资源，尽力而为；失败只记日志，不影响安装结果
+    _report(0.945, "尝试获取荒原动作")
+    try:
+        supplement_room(slug, log=log, should_stop=should_stop)
+    except Exception as e:
+        _say(log, f"[ROOM] ⚠️ 荒原模型补充失败，已跳过：{e}")
+
     # 档案 / 故事 / 生日信
     _report(0.95, "抓取角色故事与档案")
     lore_ok = fetch_lore(raw_slug, force=True, log=log, should_stop=should_stop)
@@ -1776,6 +2136,92 @@ def supplement_udimo(base_name, force=False, log=None, should_stop=None):
         updated += 1
 
     _say(log, f"[UDIMO] 完成：新增/更新 {updated} 个，已存在 {already} 个，跳过 {skipped} 个")
+    return (updated + already) > 0
+
+
+def supplement_room(base_name, force=False, log=None, should_stop=None):
+    """为已安装角色（含全部皮肤目录）补拉荒原模型并更新 config.room。
+
+    资源来自社区解包仓库（只写本地 characters/）。网络失败时保留现有配置，
+    连续 3 次失败即中止；任何情况下都不影响角色本身可用性。
+    """
+    global _ROOM_DL_FAILS, _ROOM_DL_RETRY_AT
+    base = (base_name or "").strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", base):
+        _say(log, "[ROOM] ❌ 角色目录名不合法")
+        return False
+    if time.time() < _ROOM_DL_RETRY_AT:
+        _say(log, "[ROOM] ⏸ 最近下载连续失败，10 分钟后再试")
+        return False
+    char_root = os.path.join(BASE_DIR, "characters")
+    if not os.path.isdir(char_root):
+        _say(log, "[ROOM] ❌ characters 目录不存在")
+        return False
+
+    folders = []
+    for name in sorted(os.listdir(char_root)):
+        folder = os.path.join(char_root, name)
+        cfg_path = os.path.join(folder, "config.json")
+        if not os.path.isdir(folder) or not os.path.isfile(cfg_path):
+            continue
+        cfg = _load_json(cfg_path, {})
+        if isinstance(cfg, dict) and (cfg.get("base") or name) == base:
+            folders.append((folder, cfg))
+    if not folders:
+        _say(log, f"[ROOM] ❌ 没有找到 {base} 的已安装角色")
+        return False
+
+    _say(log, f"[ROOM] 🌿 检查 {base} 的 {len(folders)} 个皮肤目录……")
+    entries = _room_index_entries(char_root, log=log)
+    if not entries:
+        return False
+
+    updated = already = skipped = 0
+    failures = 0
+    for folder, cfg in folders:
+        if should_stop is not None and should_stop():
+            _say(log, "[ROOM] ⏹ 已取消")
+            return False
+        folder_name = os.path.basename(folder)
+        cur = cfg.get("room")
+        if isinstance(cur, dict) and not _room_missing(folder, cur) and not force:
+            _say(log, f"[ROOM] ✓ {folder_name} 已有荒原模型")
+            already += 1
+            continue
+        model_id = _safe_asset_id(cfg.get("model_id"))
+        entry = entries.get(model_id)
+        if not entry:
+            entries = _room_index_entries(char_root, refresh=True, log=log) or entries
+            entry = entries.get(model_id)
+        if not entry or not entry.get("dir"):
+            _say(log, f"[ROOM] ⚠️ {folder_name} 的模型 id {model_id or '?'} 不在资源索引中")
+            skipped += 1
+            continue
+        _say(log, f"[ROOM] 🌿 下载荒原模型 {model_id} → {folder_name}")
+        info = _download_room(model_id, folder, entry, log=log, should_stop=should_stop)
+        if not info:
+            _ROOM_DL_FAILS += 1
+            failures += 1
+            skipped += 1
+            _say(log, f"[ROOM] ⚠️ {folder_name} 荒原模型下载或校验失败")
+            if failures >= 3 or _ROOM_DL_FAILS >= 3:
+                _ROOM_DL_RETRY_AT = time.time() + ROOM_INDEX_RETRY_SEC
+                _say(log, "[ROOM] ⏹ 连续失败过多，10 分钟内不再尝试下载")
+                break
+            continue
+        _ROOM_DL_FAILS = 0
+        failures = 0
+        cfg["room"] = info
+        try:
+            with open(os.path.join(folder, "config.json"), "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=4)
+        except Exception as e:
+            _say(log, f"[ROOM] ⚠️ 写入 {folder_name}/config.json 失败：{e}")
+            skipped += 1
+            continue
+        updated += 1
+
+    _say(log, f"[ROOM] 完成：新增/更新 {updated} 个，已存在 {already} 个，跳过 {skipped} 个")
     return (updated + already) > 0
 
 
@@ -1899,6 +2345,20 @@ def main(argv=None):
             target = argv[index + 1]
         ok = install_character(target, force='--force' in argv,
                                skip_voice='--skip-voice' in argv)
+        print("[DONE]" if ok else "[FAILED]")
+        return
+
+    # ---- 只补荒原动作：为已安装角色拉取社区解包资源 ----
+    if '--room-only' in argv:
+        target = ''
+        index = argv.index('--room-only')
+        if index + 1 < len(argv) and not argv[index + 1].startswith('--'):
+            target = argv[index + 1]
+        if not target:
+            print("请提供角色目录名：python spider.py --room-only <base>")
+            print("[FAILED]")
+            return
+        ok = supplement_room(target, force='--force' in argv)
         print("[DONE]" if ok else "[FAILED]")
         return
 
