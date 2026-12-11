@@ -184,6 +184,15 @@ def test_spider_pure_helpers() -> None:
     assert spider.supplement_room("") is False
     assert spider.supplement_room("../evil") is False
     assert spider.supplement_room("__smoke_no_such_base__") is False
+    old_retry = spider.ROOM_RETRY_SEC
+    try:
+        spider.ROOM_RETRY_SEC = 60
+        assert spider.room_retry_label() == "60 秒"
+        spider.ROOM_RETRY_SEC = 600
+        assert spider.room_retry_label() == "10 分钟"
+    finally:
+        spider.ROOM_RETRY_SEC = old_retry
+    assert 1 <= spider.ROOM_RETRY_SEC <= 3600
     import json as _json
     with tempfile.TemporaryDirectory() as tmp:
         default = os.path.join(tmp, "default")

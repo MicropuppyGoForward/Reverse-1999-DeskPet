@@ -203,10 +203,22 @@ ROOM_BRANCHES = ("master", "main")
 ROOM_HOSTS = {"raw.githubusercontent.com", "api.github.com"}
 ROOM_TIMEOUT = (3, 10)
 ROOM_INDEX_TTL = 7 * 24 * 3600
-ROOM_INDEX_RETRY_SEC = 600
+# 连续失败后的冷却；调试时可用 REVERSE1999_ROOM_RETRY_SEC 覆盖（秒）
+try:
+    ROOM_RETRY_SEC = int(os.environ.get("REVERSE1999_ROOM_RETRY_SEC", "60"))
+except ValueError:
+    ROOM_RETRY_SEC = 60
+ROOM_RETRY_SEC = max(1, min(ROOM_RETRY_SEC, 3600))
 _ROOM_INDEX_RETRY_AT = 0.0
 _ROOM_DL_FAILS = 0
 _ROOM_DL_RETRY_AT = 0.0
+
+
+def room_retry_label():
+    seconds = int(ROOM_RETRY_SEC)
+    if seconds < 120:
+        return f"{seconds} 秒"
+    return f"{max(1, round(seconds / 60))} 分钟"
 ROOM_INDEX_NAME = ".room_index.json"
 ROOM_HEADERS = {
     "User-Agent": HEADERS["User-Agent"],
@@ -388,7 +400,7 @@ def _room_index_entries(char_root, refresh=False, log=None):
         except Exception:
             pass
         return new_entries
-    _ROOM_INDEX_RETRY_AT = time.time() + ROOM_INDEX_RETRY_SEC
+    _ROOM_INDEX_RETRY_AT = time.time() + ROOM_RETRY_SEC
     if not entries:
         _say(log, "[ROOM] ⚠️ 无法获取荒原资源索引（网络不可用或被限流）")
     return entries
@@ -2151,7 +2163,7 @@ def supplement_room(base_name, force=False, log=None, should_stop=None):
         _say(log, "[ROOM] ❌ 角色目录名不合法")
         return False
     if time.time() < _ROOM_DL_RETRY_AT:
-        _say(log, "[ROOM] ⏸ 最近下载连续失败，10 分钟后再试")
+        _say(log, f"[ROOM] ⏸ 最近下载连续失败，{room_retry_label()}后再试")
         return False
     char_root = os.path.join(BASE_DIR, "characters")
     if not os.path.isdir(char_root):
@@ -2205,8 +2217,8 @@ def supplement_room(base_name, force=False, log=None, should_stop=None):
             skipped += 1
             _say(log, f"[ROOM] ⚠️ {folder_name} 荒原模型下载或校验失败")
             if failures >= 3 or _ROOM_DL_FAILS >= 3:
-                _ROOM_DL_RETRY_AT = time.time() + ROOM_INDEX_RETRY_SEC
-                _say(log, "[ROOM] ⏹ 连续失败过多，10 分钟内不再尝试下载")
+                _ROOM_DL_RETRY_AT = time.time() + ROOM_RETRY_SEC
+                _say(log, f"[ROOM] ⏹ 连续失败过多，{room_retry_label()}内不再尝试下载")
                 break
             continue
         _ROOM_DL_FAILS = 0

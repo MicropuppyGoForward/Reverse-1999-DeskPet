@@ -199,6 +199,8 @@ When at least two pets are on screen, they occasionally chat with each other.
 - Install tries a best-effort fetch from `myssal/Reverse-1999-CN-Asset`
   (`spider.supplement_room`: `mappings/ArcanistMap.json` → `roles/<dir>` → raw
   skel/atlas/png). Failures only log `[ROOM]` lines and never gate install.
+  Three consecutive failures pause retries for `ROOM_RETRY_SEC` (default 60 s;
+  override with `REVERSE1999_ROOM_RETRY_SEC` when debugging, 1–3600 s).
   Backfill with the 🌿 button in the character detail dialog, the home-screen
   「🌿 批量补充荒原模型」 button (`BatchRoomJob`), or
   `python spider.py --room-only <base>`.
