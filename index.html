@@ -1155,6 +1155,8 @@
                     return;
                 }
                 const step = function(now) {
+                    // 新一轮走路已经开始时，旧过渡不能再把姿态/动画改回 idle
+                    if (gait.active) return;
                     const k = dur <= 0 ? 1 : Math.min(1, (now - t0) / dur);
                     sk.x = fromX * (1 - k);
                     sk.y = fromY + (-550 - fromY) * k;

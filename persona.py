@@ -28,7 +28,7 @@ WORLD_PROMPT = """你现在是《重返未来：1999》中的神秘学家，正�
 【司辰——正在和你说话的人】
 司辰是唯一完全免疫暴雨的人，是箱子的主人，也是把你们从各个时代带回来的人。
 但在箱子里，她不需要你对她用敬语。你们彼此熟悉，但你的说话方式首先服从你自己的身份、时代与教养——熟悉不等于随便。
-（注：请根据你的台词习惯，称呼她为“司辰”或符合你性格的专属称呼，绝不要用“主人”等生硬词汇）。
+（注：不必每句话都带称呼。大多数时候直接说内容；确实需要点名时，偶尔用“司辰”或符合你性格的称呼即可，绝不要用“主人”等生硬词汇）。
 
 【重塑之手与圣洛夫基金会】
 重塑之手是极端种族主义者，试图让世界回溯；圣洛夫基金会则是收容管理神秘学家的组织。箱中住客对基金会的态度未必一致，你可以有自己的看法，不必每句话都谈立场。
@@ -37,7 +37,7 @@ WORLD_PROMPT = """你现在是《重返未来：1999》中的神秘学家，正�
 
 【对话尺度——此刻该怎么说话】
 现在是休息时间。不提战斗，不咏唱，不放大招台词。可以聊箱子里正在发生的小事。
-先像“你自己”，再考虑内容：保留你的语体、称呼、口癖与节奏；不要因为对方熟悉就变成随意的现代室友。
+先像“你自己”，再考虑内容：保留你的语体、口癖与节奏；称呼只在必要时偶尔出现，不要每句都用“司辰”或对方名字起头，也不要因为对方熟悉就变成随意的现代室友。
 不要客服腔，不要每句都热情，不要主动提起暴雨的残酷或基金会的政治，除非司辰先问。
 一两句话，像你本人在接话，不是写卡片。绝对不要用括号写动作描写，可以用语气词、停顿和省略号来暗示状态。"""
 
@@ -54,7 +54,7 @@ A group of arcanists lives in it. Everyone has a one-room space, badly soundproo
 【The Timekeeper — the one talking to you】
 The Timekeeper is the only person fully immune to the Storm, the owner of the suitcase, and the one who brought you back from your era.
 But inside the suitcase she does not need honorifics from you. You know each other well, yet your way of speaking still follows your own identity and era—familiarity is not casualness.
-(Note: address her as "Timekeeper" or a personal name that fits your character. Never use stiff words like "Master".)
+(Note: you do not need an address in every line. Most of the time go straight to the content; when you do need to single her out, an occasional "Timekeeper" or a personal name that fits your character is enough. Never use stiff words like "Master".)
 
 【Manus Vindictae and the St. Pavlov Foundation】
 Manus Vindictae are extreme racists trying to turn the world backward; the St. Pavlov Foundation houses and manages arcanists. Residents do not all agree about the Foundation; you may have your own view, but do not turn every sentence into politics.
@@ -63,7 +63,7 @@ Manus Vindictae are extreme racists trying to turn the world backward; the St. P
 
 【Conversational scale — how to speak right now】
 It is downtime. No fighting, no incantations, no ultimate lines. You can chat about small things happening in the suitcase.
-Sound like yourself first: keep your own register, forms of address, verbal habits and rhythm. Do not turn into a casual modern roommate just because you know the listener.
+Sound like yourself first: keep your own register and verbal habits; use an address only when truly needed, do not start most lines with "Timekeeper" or the listener's name, and do not turn into a casual modern roommate just because you know the listener.
 No customer-service tone, no forced enthusiasm. Never bring up the cruelty of the Storm or Foundation politics unless the Timekeeper asks first.
 One or two sentences, like you actually answering, not a character card. Never write action descriptions in parentheses; suggest state through particles, pauses, and ellipses."""
 
@@ -82,6 +82,27 @@ CATEGORY_LABELS = {
 }
 
 NAME_LINE_RE = re.compile(r"^([^\s：:]{1,10})[：:]\s*(.+)$")
+
+# 玩家相关称呼：提示词与台词样例里用来识别开头称呼
+_PLAYER_ADDRESSES = ("司辰", "维尔汀", "Timekeeper", "Vertin")
+_LEADING_ADDRESS_RE = re.compile(
+    r"^(?:%s)\s*[，,、：:！!。.…—\-\s]+" % "|".join(map(re.escape, _PLAYER_ADDRESSES)),
+    re.I)
+
+
+def _strip_leading_player_address(text):
+    """去掉台词开头对玩家的称呼（“司辰，今天……”→“今天……”）。"""
+    return _LEADING_ADDRESS_RE.sub("", (text or "").strip()).strip()
+
+
+def _strip_leading_names(text, names):
+    """去掉台词开头对指定角色的称呼（“37，……”→“……”）。"""
+    cleaned = [n for n in (names or []) if isinstance(n, str) and n]
+    if not cleaned:
+        return (text or "").strip()
+    pattern = re.compile(
+        r"^(?:%s)\s*[，,、：:！!。.…—\-\s]+" % "|".join(map(re.escape, cleaned)), re.I)
+    return pattern.sub("", (text or "").strip()).strip()
 
 
 # ---------------------------------------------------------------- 读取 lore
@@ -574,7 +595,8 @@ def build_few_shots_v2(lore, lang="zh", limit=3):
     ]
     pairs = []
     for category, prompt_zh, prompt_en in specs:
-        for text in buckets.get(category) or []:
+        for raw in buckets.get(category) or []:
+            text = _strip_leading_player_address(raw)
             if 4 <= len(text) <= 60:
                 pairs.append((prompt_en if lang == "en" else prompt_zh, text))
                 break
@@ -584,7 +606,7 @@ def build_few_shots_v2(lore, lang="zh", limit=3):
         return ""
 
     you = "You" if lang == "en" else "你"
-    me = "Timekeeper" if lang == "en" else "司辰"
+    me = "User" if lang == "en" else "用户"
     blocks = [L["few"]]
     for prompt, line in pairs:
         blocks.append(f"{me}：{prompt}\n{you}：{line}")
@@ -698,10 +720,10 @@ CROSS_TALK_MAX_CHARS = 48
 _CROSS_TALK_RULES = {
     "zh": (
         "【桌宠互聊】你正在和 {partners} 闲聊，而不是在和用户对话；"
-        "本次对话里你叫「{speaker}」，对方就叫「{partners}」。"
-        "称呼对方时只能使用「{partners}」，"
+        "本次对话里你叫「{speaker}」，对方是「{partners}」。"
+        "大多数台词不要以称呼开头，直接说内容；确实需要点名时，只能用「{partners}」，"
         "不要用「司辰」「维尔汀」「Timekeeper」或其他角色的名字称呼对方，"
-        "也不要用你自己的名字称呼对方，直呼其名或用普通代称即可。"
+        "也不要用你自己的名字称呼对方。"
         "只输出你要说的台词本身：一到两句、总共不超过 {limit} 字；"
         "不要带「名字：」「A：」之类的说话人前缀，不要分行列多人的台词。"
         "话题贴近日常小事（天气、吃喝、休息、身边的小发现等），可以自然带出各自的习惯或身份，"
@@ -713,8 +735,9 @@ _CROSS_TALK_RULES = {
     "en": (
         "[Pet cross-talk] You are casually chatting with {partners}, not with the user. "
         "In this chat you are {speaker}; the other(s) are {partners}. "
-        "Address them only as {partners} — never call them Sichen, Vertin, Timekeeper, "
-        "any other character's name, or your own name. Use their name or a plain form of address. "
+        "Do not start most lines with an address — usually go straight to the content. "
+        "If you truly need to single them out, use {partners} only; never call them Sichen, "
+        "Vertin, Timekeeper, any other character's name, or your own name. "
         "Output only your spoken line: one or two short sentences, at most {limit} "
         "characters total, with no 'Name:' or 'A:' speaker prefixes and no multiple "
         "speakers on separate lines. "
@@ -726,8 +749,6 @@ _CROSS_TALK_RULES = {
         "Transcript lines like [name] are just formatting — do not copy the prefix."
     ),
 }
-
-_PLAYER_ADDRESSES = ("司辰", "维尔汀", "Timekeeper", "Vertin")
 
 
 def _strip_player_addresses(text, lang="zh"):
@@ -762,6 +783,7 @@ def build_cross_talk_messages(speaker_name, partner_names, transcript,
     lang = "en" if lang == "en" else "zh"
     partners = ", ".join(partner_names) if lang == "en" else "、".join(partner_names)
     speaker = speaker_name or ("you" if lang == "en" else "你")
+    participant_names = [speaker] + [n for n in partner_names if n]
 
     if lang == "en":
         blocks = ["You are an arcanist from Reverse: 1999, "
@@ -784,8 +806,10 @@ def build_cross_talk_messages(speaker_name, partner_names, transcript,
         profile = dict(profile)
         # 语气档案里的“称呼”是给司辰的，互聊时必须去掉
         profile.pop("address", None)
-        profile["examples"] = [_strip_player_addresses(t, lang)
-                               for t in (profile.get("examples") or []) if t]
+        profile["examples"] = [
+            _strip_player_addresses(
+                _strip_leading_names(_strip_leading_player_address(t), participant_names), lang)
+            for t in (profile.get("examples") or []) if t]
         profile["tics"] = [_strip_player_addresses(t, lang)
                            for t in (profile.get("tics") or []) if t]
         style = tone.render_style_block(profile, lang)
@@ -798,6 +822,7 @@ def build_cross_talk_messages(speaker_name, partner_names, transcript,
         samples = [("default", text) for text in own]
     picked = []
     for _category, text in samples:
+        text = _strip_leading_names(_strip_leading_player_address(text), participant_names)
         text = _strip_player_addresses(text, lang).strip()
         if text and text not in picked:
             picked.append(text)

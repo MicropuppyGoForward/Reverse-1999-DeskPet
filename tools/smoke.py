@@ -287,6 +287,9 @@ def test_crosstalk_helpers() -> None:
     assert not crosstalk.is_eligible(Pet(_in_udimo_mode=True), now)
     assert not crosstalk.is_eligible(Pet(ai_worker=Worker()), now)
     assert not crosstalk.is_eligible(Pet(_last_interaction_at=now - 5), now)
+    # 有荒原模型的角色只在荒原形态下参与互聊
+    assert not crosstalk.is_eligible(Pet(_room_loaded=True, _persona="fight"), now)
+    assert crosstalk.is_eligible(Pet(_room_loaded=True, _persona="room"), now)
 
     pets = [Pet() for _ in range(4)]
     picked = crosstalk.pick_participants(pets, _FixedRng())
@@ -331,13 +334,16 @@ def test_crosstalk_helpers() -> None:
     assert "Vertin" in en[0]["content"] and "your own name" in en[0]["content"]
     assert "speak first" in en[1]["content"]
 
-    # 互聊台词样例里的玩家称呼会被替换，避免模型学去叫同伴
+    # 互聊台词样例里的玩家称呼会被替换/去掉，避免模型学去叫同伴
     lore = {"name_zh": "测试", "voice_lines": [
-        {"category": "default", "zh": "司辰，今天风好大。"}]}
+        {"category": "default", "zh": "司辰，今天风好大。"},
+        {"category": "default", "zh": "玛蒂尔达，别站在风口。"}]}
     sample_msgs = persona.build_cross_talk_messages(
-        "测试", ["同伴"], "", lore=lore, lang="zh")
-    assert "· “你，今天风好大。”" in sample_msgs[0]["content"]
+        "测试", ["玛蒂尔达"], "", lore=lore, lang="zh")
+    assert "· “今天风好大。”" in sample_msgs[0]["content"]
+    assert "· “别站在风口。”" in sample_msgs[0]["content"]
     assert "司辰，今天风好大" not in sample_msgs[0]["content"]
+    assert "玛蒂尔达，别站在风口" not in sample_msgs[0]["content"]
     assert persona.display_name({"name_zh": "中", "name_en": "En"}, "en") == "En"
     assert persona.display_name(None, "zh", "fallback") == "fallback"
 
@@ -394,6 +400,23 @@ def test_gather_walk_speed() -> None:
     assert main.gather_walk_speed(10) == 20
     assert main.gather_walk_speed("bogus") == 60
     assert main.gather_walk_speed(None) == 60
+
+
+def test_address_style() -> None:
+    import persona
+
+    zh = persona.build_system_prompt(None, lang="zh")
+    en = persona.build_system_prompt(None, lang="en")
+    assert "不必每句话都带称呼" in zh
+    assert "不要每句都用“司辰”或对方名字起头" in zh
+    assert "do not need an address in every line" in en
+    assert "do not start most lines" in en
+    few = persona.build_few_shots_v2(
+        {"voice_lines": [{"category": "default", "zh": "司辰，早上好。",
+                          "en": "Timekeeper, good morning."}]}, lang="zh")
+    assert "用户：" in few
+    assert "司辰，早上好" not in few
+    assert "早上好。" in few
 
 
 def test_pet_roster() -> None:
@@ -468,6 +491,7 @@ def main() -> int:
     check("skill animation sequence", test_skill_animation_sequence)
     check("room action pool", test_room_action_pool)
     check("gather walk speed", test_gather_walk_speed)
+    check("address style", test_address_style)
     check("app config normalization", test_app_config_normalization)
     check("cross-talk helpers", test_crosstalk_helpers)
 

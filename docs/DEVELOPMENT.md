@@ -140,16 +140,20 @@ When at least two pets are on screen, they occasionally chat with each other.
   `off` stops conversations immediately and the scheduler keeps a 60 s idle
   poll, so re-enabling applies without restarting the pet.
 - Participation: random 2–3 visible, idle pets (not sleeping/dragging/switching/
-  walking/udimo, no running AI request, no user interaction in the last 30 s),
-  2–4 lines, speakers rotate without repeating the same pet twice in a row.
+  walking/udimo, no running AI request, no user interaction in the last 30 s);
+  pets that have a room model must also be in the room persona, so the gathering
+  walk always has a real `walk` clip. 2–4 lines, speakers rotate without
+  repeating the same pet twice in a row.
 - Gathering: before the first line the participants walk toward the group
   midpoint (targets spaced ~0.55× window width) via `start_walk(target_x,
   manual=True)` with a mildly faster `walk_speed` (`gather_walk_speed`: +10,
-  capped at 70, never slower than the user's setting), capped at 12 s. If the
-  group is already closer than the target spread, nobody moves — they keep
-  their positions instead of being pushed apart. Right before the first line
-  everyone turns toward the group center via `window.setFacing` (mirror only,
-  no walk lean). Cancel stops the walks and restores the speed.
+  capped at 70, never slower than the user's setting), capped at 12 s.
+  `start_walk` defers (and requests the room persona) whenever a room model is
+  loaded but the pet is not in it, so strolls never fall back to the procedural
+  fight gait. If the group is already closer than the target spread, nobody
+  moves — they keep their positions instead of being pushed apart. Right before
+  the first line everyone turns toward the group center via `window.setFacing`
+  (mirror only, no walk lean). Cancel stops the walks and restores the speed.
 - Tone: the cross-talk prompt keeps replies on everyday small talk (weather,
   food, rest, small observations) and forbids expanding grand world lore —
   explicitly no "Storm"/setting events — while still allowing character habits
@@ -157,13 +161,18 @@ When at least two pets are on screen, they occasionally chat with each other.
 - Output hygiene: cross-talk no longer reuses the player-facing world prompt.
   `persona.build_cross_talk_messages` assembles its own system prompt (suitcase
   scene + character card + style profile without the `address` field + voice
-  samples whose 司辰/维尔汀/Timekeeper/Vertin mentions are replaced with a plain
-  “you”), then locks the identities: “you are <speaker>, the other(s) are
-  <partners>; address them only by that name, never player names or your own”.
+  samples whose leading participant/player names are stripped and remaining
+  司辰/维尔汀/Timekeeper/Vertin mentions replaced with a plain “you”), then
+  states the identities and asks to avoid address-heavy openings: “you are
+  <speaker>, the other(s) are <partners>; do not start most lines with an
+  address, and if you must, never player names or your own name”.
   Speaker prefixes / multi-speaker output are forbidden. The transcript uses
   `[name] line` formatting (not `name:`), and `crosstalk.clean_line` strips
   `A:` / `Name：` prefixes (real participant names included), keeps only the
   first line, drops quotes/actions/parentheticals and clamps to one sentence.
+  The normal-chat world prompt likewise asks for few address-heavy openings,
+  the tone profile's `address` line is marked optional, and few-shot examples
+  use a neutral 用户/User label with leading 司辰 stripped.
 - Content: each line is one request through `persona.build_cross_talk_messages`
   (cross-talk-specific system prompt + the transcript so far). AI lines are
   subtitle-only — there is no TTS. When no API key is configured or a request
@@ -216,8 +225,10 @@ When at least two pets are on screen, they occasionally chat with each other.
   `window.roomAnimations`.
 - Walking loops the room `walk` clip when available (`walkTimeScale` from
   `room.time_scale`); the lifecycle `complete` event of a looping clip must not
-  be treated as “finished”. Procedural gait remains the fallback. Character
-  switches dispose the room player and reload it after `READY`.
+  be treated as “finished”. The 220 ms `stopGait` fade aborts when a new gait
+  has already started, so a stale stop transition cannot replace a fresh walk
+  with idle. Procedural gait remains the fallback for models without a walk
+  clip. Character switches dispose the room player and reload it after `READY`.
 
 ## 7. Adding strings
 

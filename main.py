@@ -2222,6 +2222,12 @@ class DesktopPet(QMainWindow):
         distance = target_x - self.x()
         if abs(distance) < 20:
             return False
+        # 有荒原模型时只在荒原形态下散步：否则 JS 找不到 walk 剪辑，会退化成程序化假步态
+        if (self._room_loaded and not self._in_udimo_mode
+                and (self._persona != "room" or self._persona_wanted != "room"
+                     or self._persona_ack_pending)):
+            self._request_persona("room")
+            return False
         self.walk_dir = 1 if distance > 0 else -1
         self.walk_target_x = target_x
         self._walk_x_float = float(self.x())

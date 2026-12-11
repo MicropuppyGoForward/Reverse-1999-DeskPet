@@ -37,7 +37,7 @@ STOPWORDS = set(
 LANG_LABELS = {
     "zh": {
         "header": "【你的说话方式——这是最高优先级的规则，先像这个人，再考虑内容】",
-        "address": "称呼对方：{value}",
+        "address": "称呼对方（仅在必要时偶尔使用）：{value}",
         "self": "自称：{value}",
         "register": "语体：{value}",
         "sentence": "句子：{value}",
@@ -50,7 +50,7 @@ LANG_LABELS = {
     },
     "en": {
         "header": "【How you speak — highest priority: sound like this person before anything else】",
-        "address": "Address the listener as: {value}",
+        "address": "Address the listener (only occasionally, when truly needed): {value}",
         "self": "Refer to yourself as: {value}",
         "register": "Register: {value}",
         "sentence": "Sentences: {value}",

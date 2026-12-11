@@ -55,6 +55,9 @@ def is_eligible(pet, now, quiet=QUIET_SECONDS):
     for attr in ("is_sleeping", "is_dragging", "is_switching", "is_walking", "_in_udimo_mode"):
         if getattr(pet, attr, False):
             return False
+    # 有荒原模型的角色只在荒原形态下互聊，避免战斗形态/切换途中集合时没有 walk 剪辑
+    if getattr(pet, "_room_loaded", False) and getattr(pet, "_persona", "") != "room":
+        return False
     worker = getattr(pet, "ai_worker", None)
     if worker is not None and getattr(worker, "isRunning", lambda: False)():
         return False
