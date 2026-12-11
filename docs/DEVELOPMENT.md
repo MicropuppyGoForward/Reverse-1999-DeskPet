@@ -205,7 +205,9 @@ When at least two pets are on screen, they occasionally chat with each other.
   in JS and runs after the current fade; Qt only executes the pending persona
   callback when `PERSONA_READY` matches `_persona_wanted` (with
   `_persona_ack_pending` preventing stale-ack shortcuts), so skills requested
-  mid-transition still land on the fight model.
+  mid-transition still land on the fight model. Facing is kept in the global
+  `stageFacing` sign and applied by `skeletonPose`, so a crossfade never mirrors
+  the incoming model back to the default left-facing pose.
   `window.availableAnimations` stays the fight list; room actions live in
   `window.roomAnimations`.
 - Walking loops the room `walk` clip when available (`walkTimeScale` from

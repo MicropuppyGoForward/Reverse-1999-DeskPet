@@ -141,6 +141,8 @@
         let baseScale = 1;
         let stageOffsetY = 0;
         let walkLean = 0;
+        // 舞台朝向：+1 = 素材默认朝左，-1 = 镜像朝右；切形态/新建模型都要继承
+        let stageFacing = 1;
         let gait = { active: false, raf: 0 };
 
         // ================= 双槽舞台 =================
@@ -189,7 +191,7 @@
 
         function skeletonPose(inst) {
             if (!inst || !inst.skeleton) return;
-            inst.skeleton.scaleX = 2.0;
+            inst.skeleton.scaleX = 2.0 * stageFacing;
             inst.skeleton.scaleY = 2.0;
             inst.skeleton.x = 0;
             inst.skeleton.y = -550;
@@ -943,8 +945,9 @@
         }
 
         function gaitSetFacing(dir) {
+            stageFacing = gaitFacingSign(dir);
             if (petPlayer && petPlayer.skeleton) {
-                petPlayer.skeleton.scaleX = 2.0 * gaitFacingSign(dir);
+                petPlayer.skeleton.scaleX = 2.0 * stageFacing;
             }
         }
 
