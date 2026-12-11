@@ -127,10 +127,22 @@ AI_DEFAULT_CONFIG = {
     "model": AI_PRESETS["bigmodel"]["model"],
     "api_key": "",
     "temperature": 0.8,
-    "max_tokens": 160,
+    "max_tokens": 1024,
     "history_turns": 8,
     "stream": True,
 }
+
+# 部分模型（deepseek flash 等）会先消耗推理额度，160 上限会让正文被截断
+AI_MIN_MAX_TOKENS = 1024
+AI_CROSS_TALK_MIN_TOKENS = 512
+
+
+def ai_max_tokens(value, minimum=AI_MIN_MAX_TOKENS):
+    try:
+        tokens = int(value)
+    except (TypeError, ValueError):
+        tokens = 0
+    return max(int(minimum), tokens)
 AI_ERROR_TEXT = {
     "auth": "钥匙好像不太对…脑内的信号接不上。",
     "rate": "等一下，我这边有点忙不过来了。",
@@ -510,6 +522,7 @@ class AIChatWorker(QThread):
     def _run_stream(self, url, headers, data):
         data = dict(data, stream=True)
         text = ""
+        finish = ""
         with requests.post(url, headers=headers, json=data, stream=True, timeout=(5, 30)) as resp:
             if resp.status_code != 200:
                 self.failed.emit(self._describe_http(resp.status_code, resp.text))
@@ -530,11 +543,15 @@ class AIChatWorker(QThread):
                 except Exception:
                     continue
                 choices = chunk.get("choices") or []
-                delta = (choices[0] or {}).get("delta") or {}
+                choice = (choices[0] or {}) if choices else {}
+                finish = choice.get("finish_reason") or finish
+                delta = choice.get("delta") or {}
                 piece = delta.get("content") or ""
                 if piece:
                     text += piece
                     self.chunk_received.emit(text)
+        if finish == "length" and text:
+            print(f"⚠️ AI 回复达到 max_tokens（{data.get('max_tokens')}）上限，正文可能被截断")
         return text
 
     def _run_once(self, url, headers, data):
@@ -542,7 +559,13 @@ class AIChatWorker(QThread):
         if resp.status_code != 200:
             self.failed.emit(self._describe_http(resp.status_code, resp.text))
             return None
-        return resp.json()["choices"][0]["message"]["content"]
+        choices = (resp.json() or {}).get("choices") or []
+        if not choices:
+            return ""
+        choice = choices[0] or {}
+        if choice.get("finish_reason") == "length":
+            print(f"⚠️ AI 回复达到 max_tokens（{data.get('max_tokens')}）上限，正文可能被截断")
+        return (choice.get("message") or {}).get("content") or ""
 
     def run(self):
         url, headers, data = self._request_kwargs()
@@ -919,7 +942,8 @@ class DesktopPet(QMainWindow):
             return
         self._note_interaction()
 
-        cfg = AI_CONFIG
+        cfg = dict(AI_CONFIG or {})
+        cfg["max_tokens"] = ai_max_tokens(cfg.get("max_tokens"))
         if not (cfg.get("api_key") or AI_API_KEY):
             self.play_js("window.showSubtitle('还没填 API Key 呀，我帮你打开面板~', 3.5)")
             self.show_panel()
@@ -2978,7 +3002,7 @@ class CrossTalkManager:
 
     def _speak_ai(self, token, index, speaker):
         cfg = dict(AI_CONFIG or {})
-        cfg["max_tokens"] = 80
+        cfg["max_tokens"] = ai_max_tokens(cfg.get("max_tokens"), AI_CROSS_TALK_MIN_TOKENS)
         lang = i18n.reply_lang(getattr(speaker, "app_config", None))
         speaker_name = self._display_name(speaker, lang)
         partners = [self._display_name(pet, lang) for pet in self._participants

@@ -84,7 +84,7 @@ AI_DEFAULT_CONFIG = {
     "model": AI_PRESETS["bigmodel"]["model"],
     "api_key": "",
     "temperature": 0.6,
-    "max_tokens": 120,
+    "max_tokens": 1024,
     "history_turns": 8,
     "stream": True,
 }
@@ -1077,7 +1077,7 @@ class OobeWizard(QDialog):
             "model": self.input_model.text().strip(),
             "api_key": self.input_key.text().strip(),
             "temperature": 0.8,
-            "max_tokens": 160,
+            "max_tokens": 1024,
             "history_turns": 6,
             "stream": True,
         }
@@ -2101,7 +2101,7 @@ class PanelWindow(QMainWindow):
             "model": self.input_model.text().strip(),
             "api_key": self.input_ai_key.text().strip(),
             "temperature": 0.6,
-            "max_tokens": 120,
+            "max_tokens": 1024,
             "history_turns": self.spin_history.value(),
             "stream": self.check_stream.isChecked(),
         }

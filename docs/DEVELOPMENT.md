@@ -89,7 +89,10 @@ Quick orientation:
 - `main.py` — window/mask (`_apply_window_mask`, `visible_height`), WebEngine,
   gravity/drag, walking (`start_walk`/`_walk_tick`), skills
   (`execute_skill_from_board`), voices (`play_sound` priority gate), AI chat
-  (`AIChatWorker`).
+  (`AIChatWorker`). Normal chat floors the request `max_tokens` at 1024
+  (cross-talk at 512) since reasoning-capable models spend part of the budget
+  before the visible answer; the worker logs a warning on
+  `finish_reason=length`.
 - `panel.py` — tabs, `OobeWizard`, installer jobs, `DetailDialog`,
   preferences.
 - `spider.py` — `fetch_character_list`, `fetch_lore`, `fetch_anecdote`,

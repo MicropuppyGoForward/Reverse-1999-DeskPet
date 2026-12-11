@@ -419,6 +419,20 @@ def test_address_style() -> None:
     assert "早上好。" in few
 
 
+def test_ai_max_tokens() -> None:
+    import app_paths
+
+    app_paths.legacy_dirs = lambda: []
+    import main
+
+    assert main.ai_max_tokens(120) == 1024
+    assert main.ai_max_tokens(2048) == 2048
+    assert main.ai_max_tokens(None) == 1024
+    assert main.ai_max_tokens("bad") == 1024
+    assert main.ai_max_tokens(80, 512) == 512
+    assert main.ai_max_tokens(900, 512) == 900
+
+
 def test_pet_roster() -> None:
     import app_paths
 
@@ -492,6 +506,7 @@ def main() -> int:
     check("room action pool", test_room_action_pool)
     check("gather walk speed", test_gather_walk_speed)
     check("address style", test_address_style)
+    check("ai max tokens", test_ai_max_tokens)
     check("app config normalization", test_app_config_normalization)
     check("cross-talk helpers", test_crosstalk_helpers)
 
