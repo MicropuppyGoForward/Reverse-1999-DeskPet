@@ -144,27 +144,31 @@ When at least two pets are on screen, they occasionally chat with each other.
   2–4 lines, speakers rotate without repeating the same pet twice in a row.
 - Gathering: before the first line the participants walk toward the group
   midpoint (targets spaced ~0.55× window width) via `start_walk(target_x,
-  manual=True)` with a temporarily faster `walk_speed` (`GATHER_SPEED = 120`),
-  capped at 12 s. If the group is already closer than the target spread, nobody
-  moves — they keep their positions instead of being pushed apart. Right before
-  the first line everyone turns toward the group center via `window.setFacing`
-  (mirror only, no walk lean). Cancel stops the walks and restores the speed.
+  manual=True)` with a mildly faster `walk_speed` (`gather_walk_speed`: +10,
+  capped at 70, never slower than the user's setting), capped at 12 s. If the
+  group is already closer than the target spread, nobody moves — they keep
+  their positions instead of being pushed apart. Right before the first line
+  everyone turns toward the group center via `window.setFacing` (mirror only,
+  no walk lean). Cancel stops the walks and restores the speed.
 - Tone: the cross-talk prompt keeps replies on everyday small talk (weather,
   food, rest, small observations) and forbids expanding grand world lore —
   explicitly no "Storm"/setting events — while still allowing character habits
   and identity to color the lines.
-- Output hygiene: the prompt states the player ("司辰"/Timekeeper) is not part of
-  the chat, so partners are addressed by name rather than with player-facing
-  titles, and forbids speaker prefixes / multi-speaker output. The transcript
-  uses `[name] line` formatting (not `name:`), and `crosstalk.clean_line` strips
+- Output hygiene: cross-talk no longer reuses the player-facing world prompt.
+  `persona.build_cross_talk_messages` assembles its own system prompt (suitcase
+  scene + character card + style profile without the `address` field + voice
+  samples whose 司辰/维尔汀/Timekeeper/Vertin mentions are replaced with a plain
+  “you”), then locks the identities: “you are <speaker>, the other(s) are
+  <partners>; address them only by that name, never player names or your own”.
+  Speaker prefixes / multi-speaker output are forbidden. The transcript uses
+  `[name] line` formatting (not `name:`), and `crosstalk.clean_line` strips
   `A:` / `Name：` prefixes (real participant names included), keeps only the
   first line, drops quotes/actions/parentheticals and clamps to one sentence.
 - Content: each line is one request through `persona.build_cross_talk_messages`
-  (persona system prompt + a "you are chatting with <partners>" block + the
-  transcript so far). AI lines are subtitle-only — there is no TTS. When no API
-  key is configured or a request fails/times out (12 s per line, 90 s per
-  conversation), the remaining lines fall back to each pet's `idle_chats` voice
-  line via `play_sound(priority=10)`.
+  (cross-talk-specific system prompt + the transcript so far). AI lines are
+  subtitle-only — there is no TTS. When no API key is configured or a request
+  fails/times out (12 s per line, 90 s per conversation), the remaining lines
+  fall back to each pet's `idle_chats` voice line via `play_sound(priority=10)`.
 - Display: `showSubtitleStream` per line (4–7 s from text length) plus a
   `posture`/`giddy` gesture. Any interaction on any pet (click, double-click,
   right-click, switch, close, chat) cancels the rest and hides the subtitles

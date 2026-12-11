@@ -319,12 +319,25 @@ def test_crosstalk_helpers() -> None:
     assert "桌宠互聊" in msgs[0]["content"] and "B、C" in msgs[0]["content"]
     assert "日常小事" in msgs[0]["content"] and "暴雨" in msgs[0]["content"]
     assert "司辰" in msgs[0]["content"] and "前缀" in msgs[0]["content"]
+    assert "本次对话里你叫「A」" in msgs[0]["content"]
+    assert "维尔汀" in msgs[0]["content"]
+    assert "你自己的名字" in msgs[0]["content"]
     assert "对话记录" in msgs[1]["content"] and "[B] 你好" in msgs[1]["content"]
     en = persona.build_cross_talk_messages("A", ["B"], "", lang="en")
     assert "cross-talk" in en[0]["content"].lower()
     assert "everyday small talk" in en[0]["content"] and "Storm" in en[0]["content"]
     assert "Timekeeper" in en[0]["content"] and "speaker prefixes" in en[0]["content"]
+    assert "In this chat you are A" in en[0]["content"]
+    assert "Vertin" in en[0]["content"] and "your own name" in en[0]["content"]
     assert "speak first" in en[1]["content"]
+
+    # 互聊台词样例里的玩家称呼会被替换，避免模型学去叫同伴
+    lore = {"name_zh": "测试", "voice_lines": [
+        {"category": "default", "zh": "司辰，今天风好大。"}]}
+    sample_msgs = persona.build_cross_talk_messages(
+        "测试", ["同伴"], "", lore=lore, lang="zh")
+    assert "· “你，今天风好大。”" in sample_msgs[0]["content"]
+    assert "司辰，今天风好大" not in sample_msgs[0]["content"]
     assert persona.display_name({"name_zh": "中", "name_en": "En"}, "en") == "En"
     assert persona.display_name(None, "zh", "fallback") == "fallback"
 
@@ -367,6 +380,20 @@ def test_room_action_pool() -> None:
     assert main.room_action_pool(None) == []
     only_loop = ["idle_birthday_loop"]
     assert main.room_action_pool(only_loop) == ["idle_birthday_loop"]
+
+
+def test_gather_walk_speed() -> None:
+    import app_paths
+
+    app_paths.legacy_dirs = lambda: []
+    import main
+
+    assert main.gather_walk_speed(50) == 60
+    assert main.gather_walk_speed(65) == 70
+    assert main.gather_walk_speed(120) == 120
+    assert main.gather_walk_speed(10) == 20
+    assert main.gather_walk_speed("bogus") == 60
+    assert main.gather_walk_speed(None) == 60
 
 
 def test_pet_roster() -> None:
@@ -440,6 +467,7 @@ def main() -> int:
     check("pet roster sanitizer", test_pet_roster)
     check("skill animation sequence", test_skill_animation_sequence)
     check("room action pool", test_room_action_pool)
+    check("gather walk speed", test_gather_walk_speed)
     check("app config normalization", test_app_config_normalization)
     check("cross-talk helpers", test_crosstalk_helpers)
 

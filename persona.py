@@ -698,7 +698,10 @@ CROSS_TALK_MAX_CHARS = 48
 _CROSS_TALK_RULES = {
     "zh": (
         "【桌宠互聊】你正在和 {partners} 闲聊，而不是在和用户对话；"
-        "司辰（玩家）不在场，不要用「司辰」等对玩家的称呼叫同伴，直呼名字或用普通代称即可。"
+        "本次对话里你叫「{speaker}」，对方就叫「{partners}」。"
+        "称呼对方时只能使用「{partners}」，"
+        "不要用「司辰」「维尔汀」「Timekeeper」或其他角色的名字称呼对方，"
+        "也不要用你自己的名字称呼对方，直呼其名或用普通代称即可。"
         "只输出你要说的台词本身：一到两句、总共不超过 {limit} 字；"
         "不要带「名字：」「A：」之类的说话人前缀，不要分行列多人的台词。"
         "话题贴近日常小事（天气、吃喝、休息、身边的小发现等），可以自然带出各自的习惯或身份，"
@@ -708,10 +711,10 @@ _CROSS_TALK_RULES = {
         "对话记录里的 [名字] 只是格式标记，不要模仿。"
     ),
     "en": (
-        "[Pet cross-talk] You are casually chatting with {partners}, not with the user; "
-        "the player (Timekeeper) is not part of this chat — never address your partners "
-        "with player-facing titles such as 'Timekeeper' or 'Sichen'; use their names or "
-        "plain forms of address. "
+        "[Pet cross-talk] You are casually chatting with {partners}, not with the user. "
+        "In this chat you are {speaker}; the other(s) are {partners}. "
+        "Address them only as {partners} — never call them Sichen, Vertin, Timekeeper, "
+        "any other character's name, or your own name. Use their name or a plain form of address. "
         "Output only your spoken line: one or two short sentences, at most {limit} "
         "characters total, with no 'Name:' or 'A:' speaker prefixes and no multiple "
         "speakers on separate lines. "
@@ -723,6 +726,17 @@ _CROSS_TALK_RULES = {
         "Transcript lines like [name] are just formatting — do not copy the prefix."
     ),
 }
+
+_PLAYER_ADDRESSES = ("司辰", "维尔汀", "Timekeeper", "Vertin")
+
+
+def _strip_player_addresses(text, lang="zh"):
+    """互聊台词样例里出现玩家称呼时换成普通第二人称，避免模型学去叫同伴。"""
+    out = text or ""
+    replacement = "你" if lang == "zh" else "you"
+    for name in _PLAYER_ADDRESSES:
+        out = out.replace(name, replacement)
+    return out
 
 
 def display_name(lore, lang="zh", fallback=""):
@@ -738,16 +752,72 @@ def display_name(lore, lang="zh", fallback=""):
 
 def build_cross_talk_messages(speaker_name, partner_names, transcript,
                               lore=None, subtitles=None, state="", lang="zh",
-                              char_dir=None, char_config=None):
-    """互聊用的 messages：只含 system + user，不读写角色的私聊历史。"""
+                              char_dir=None, char_config=None, profile=None):
+    """互聊用的 messages：只含 system + user，不读写角色的私聊历史。
+
+    互聊对象是同伴而不是司辰，因此这里单独拼一套提示：不带“玩家在跟你说话”
+    的世界观段、不带以司辰为提问方的对话示例，台词样例里的玩家称呼也会替换掉，
+    并在规则里锁定对方的名字。
+    """
     lang = "en" if lang == "en" else "zh"
     partners = ", ".join(partner_names) if lang == "en" else "、".join(partner_names)
-    system_prompt = build_system_prompt(
-        lore=lore, subtitles=subtitles, user_message="", state=state, lang=lang,
-        char_dir=char_dir, char_config=char_config)
-    system_prompt += "\n\n" + _CROSS_TALK_RULES[lang].format(
+    speaker = speaker_name or ("you" if lang == "en" else "你")
+
+    if lang == "en":
+        blocks = ["You are an arcanist from Reverse: 1999, "
+                  "chatting with fellow companions inside the suitcase."]
+    else:
+        blocks = ["你是《重返未来：1999》中的神秘学家，正待在箱子里和同伴闲聊。"]
+
+    card = build_character_card(lore, lang)
+    if card:
+        blocks.append(card)
+
+    if profile is None and char_dir:
+        try:
+            profile = tone.load_profile(char_dir, char_config)
+        except Exception:
+            profile = None
+    if profile is None and lore:
+        profile = tone.heuristic_profile(lore, subtitles, lang=lang)
+    if profile:
+        profile = dict(profile)
+        # 语气档案里的“称呼”是给司辰的，互聊时必须去掉
+        profile.pop("address", None)
+        profile["examples"] = [_strip_player_addresses(t, lang)
+                               for t in (profile.get("examples") or []) if t]
+        profile["tics"] = [_strip_player_addresses(t, lang)
+                           for t in (profile.get("tics") or []) if t]
+        style = tone.render_style_block(profile, lang)
+        if style:
+            blocks.append(style)
+
+    samples = tone.collect_lines(lore, subtitles, lang)
+    if not samples and lore:
+        own, _name = extract_character_lines(lore, limit=6, lang=lang)
+        samples = [("default", text) for text in own]
+    picked = []
+    for _category, text in samples:
+        text = _strip_player_addresses(text, lang).strip()
+        if text and text not in picked:
+            picked.append(text)
+        if len(picked) >= 6:
+            break
+    if picked:
+        header = ("【你平时的台词样例——只模仿语气；其中的称呼与本次对话无关】"
+                  if lang == "zh" else
+                  "[Your usual lines — imitate the tone only; addresses in them do not apply here]")
+        blocks.append(header + "\n" + "\n".join(f"· “{text}”" for text in picked))
+
+    state_block = build_state_block(state, lang)
+    if state_block:
+        blocks.append(state_block)
+
+    blocks.append(_CROSS_TALK_RULES[lang].format(
+        speaker=speaker,
         partners=partners or ("others" if lang == "en" else "同伴"),
-        limit=CROSS_TALK_MAX_CHARS)
+        limit=CROSS_TALK_MAX_CHARS))
+    system_prompt = "\n\n".join(blocks)
     if transcript:
         if lang == "en":
             user = (f"[Conversation so far]\n{transcript}\n\n"

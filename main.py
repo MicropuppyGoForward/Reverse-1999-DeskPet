@@ -648,6 +648,20 @@ def room_action_pool(animations, move_prefixes=("walk", "run", "move", "march", 
     return pool
 
 
+GATHER_SPEED_BONUS = 10.0
+GATHER_SPEED_CAP = 70.0
+
+
+def gather_walk_speed(walk_speed):
+    """互聊集合用速度：比正常散步略快，但不压低用户配置的高速。"""
+    try:
+        base = float(walk_speed)
+    except (TypeError, ValueError):
+        base = 50.0
+    base = max(10.0, min(120.0, base))
+    return max(base, min(base + GATHER_SPEED_BONUS, GATHER_SPEED_CAP))
+
+
 # ================= 桌宠主窗口 =================
 class DesktopPet(QMainWindow):
     def __init__(self, manager=None, initial_char=None):
@@ -2779,7 +2793,6 @@ class CrossTalkManager:
     AI_TIMEOUT_MS = 12000
     SESSION_MAX_SEC = 90.0
     GATHER_MAX_SEC = 12.0
-    GATHER_SPEED = 120
 
     def __init__(self, manager):
         self.manager = manager
@@ -2867,7 +2880,7 @@ class CrossTalkManager:
                     pass
                 speed = getattr(pet, "walk_speed", 55)
                 self._walk_backup[id(pet)] = speed
-                pet.walk_speed = max(speed, self.GATHER_SPEED)
+                pet.walk_speed = gather_walk_speed(speed)
                 started = False
                 try:
                     started = pet.start_walk(target_x=target, manual=True)
